@@ -778,6 +778,48 @@ proc create_root_design { parentCell } {
 # ILA
 #=============================================
 
+  # FPGA XDMA EP bypass BAR 到 DDR 的 AXI-MM P2P 访问。
+  set system_ila_4 [ create_bd_cell -type ip -vlnv xilinx.com:ip:system_ila:1.1 system_ila_4 ]
+  set_property -dict [ list \
+    CONFIG.C_NUM_MONITOR_SLOTS {1} \
+    CONFIG.C_DATA_DEPTH {4096}
+   ] $system_ila_4
+
+  connect_bd_net [get_bd_pins xdma_ep/axi_aclk] [get_bd_pins system_ila_4/clk]
+  connect_bd_net [get_bd_pins xdma_ep/axi_aresetn] [get_bd_pins system_ila_4/resetn]
+  # SLOT_0_AXI: x86/QEMU/真实 NVMe 通过 XDMA EP bypass BAR 访问 DDR。
+  connect_bd_intf_net [get_bd_intf_pins system_ila_4/SLOT_0_AXI] [get_bd_intf_pins xdma_ep/M_AXI_BYPASS]
+
+  # Role DDR/MMIO visibility.  All slots use xdma_ep/axi_aclk so the
+  # mem path and role IO path can be compared in the same capture.
+  set system_ila_6 [ create_bd_cell -type ip -vlnv xilinx.com:ip:system_ila:1.1 system_ila_6 ]
+  set_property -dict [ list \
+    CONFIG.C_NUM_MONITOR_SLOTS {3} \
+    CONFIG.C_DATA_DEPTH {2048}
+   ] $system_ila_6
+
+  connect_bd_net [get_bd_pins xdma_ep/axi_aclk] [get_bd_pins system_ila_6/clk]
+  connect_bd_net [get_bd_pins xdma_ep/axi_aresetn] [get_bd_pins system_ila_6/resetn]
+  # SLOT_0_AXI: role transaction before axi_ic_ddr_mem_reg_slice_S01.
+  connect_bd_intf_net [get_bd_intf_pins system_ila_6/SLOT_0_AXI] [get_bd_intf_pins axi_ic_ddr_mem_reg_slice_S01/S_AXI]
+  # SLOT_1_AXI: transaction released by axi_ic_ddr_mem_reg_slice_S01.
+  connect_bd_intf_net [get_bd_intf_pins system_ila_6/SLOT_1_AXI] [get_bd_intf_pins axi_ic_ddr_mem_reg_slice_S01/M_AXI]
+  # SLOT_2_AXI: role MMIO/IO master before axi_ic_role_io_reg_slice_S00.
+  connect_bd_intf_net [get_bd_intf_pins system_ila_6/SLOT_2_AXI] [get_bd_intf_pins axi_ic_role_io_reg_slice_S00/S_AXI]
+
+  # Final virtual PCIe proxy C2H packet stream visibility.
+  set system_ila_5 [ create_bd_cell -type ip -vlnv xilinx.com:ip:system_ila:1.1 system_ila_5 ]
+  set_property -dict [ list \
+    CONFIG.C_NUM_MONITOR_SLOTS {1} \
+    CONFIG.C_MON_TYPE {INTERFACE} \
+    CONFIG.C_SLOT_0_INTF_TYPE {xilinx.com:interface:axis_rtl:1.0} \
+    CONFIG.C_DATA_DEPTH {2048}
+   ] $system_ila_5
+
+  connect_bd_net [get_bd_pins xdma_ep/axi_aclk] [get_bd_pins system_ila_5/clk]
+  connect_bd_net [get_bd_pins xdma_ep/axi_aresetn] [get_bd_pins system_ila_5/resetn]
+  connect_bd_intf_net [get_bd_intf_pins system_ila_5/SLOT_0_AXIS] [get_bd_intf_pins axis_rs_proxy_c2h_out/M_AXIS]
+
 
 
 #=============================================
