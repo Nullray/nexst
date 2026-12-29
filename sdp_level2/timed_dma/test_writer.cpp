@@ -16,8 +16,17 @@ void run(unsigned window,unsigned burst,unsigned period,unsigned off,unsigned le
   for(auto &b:job.bytes)b=gen();
   Transfer x;
   std::vector<Reply> seq,heads;
+  StageRegisters regs;
+  Reply bar{};bar.fill(0xdeadbeef);
   auto desc=stage_job(job,{window,burst,period},x,0,[&](Reply w){
-    seq.push_back(w);
+    unsigned writes=0;
+    regs.append(w,[&](unsigned i,u32 value){
+      ++writes;
+      bar[i]=value;
+      if(i==9)assert(bar==w);
+    });
+    assert(bar==w && (seq.empty()?writes==10:writes>=2));
+    seq.push_back(bar);
     if(w[9]&(1<<11))heads.push_back(w);
   });
   auto send=[&](const Reply& w){for(int i=0;i<10;i++)v.packet[i]=w[i];};
