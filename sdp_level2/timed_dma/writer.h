@@ -2,6 +2,23 @@
 #include "controller.h"
 namespace fsnv {
 struct WriteConfig { u32 window=8,burst=2,period=1; };
+// word0..7 are retained until overwritten. Scope the cache to one payload:
+// other bridge replies can overwrite any word between requests.
+struct StageRegisters {
+  Reply prev{};
+  bool valid=false;
+  template<class Put> void append(const Reply& w, Put put){
+    for(unsigned i=0;i<8;i++){
+      if(!valid || prev[i]!=w[i]){
+        put(i,w[i]);
+        prev[i]=w[i];
+      }
+    }
+    valid=true;
+    put(8,w[8]); // address
+    put(9,w[9]); // append strobe, always last
+  }
+};
 struct Transfer {
   u64 dispatch=0,first_b=0,last_b=0,first_w=0,last_w=0,first_aw=0;
   u32 beats=0,bursts=0,peak=0,spacing=0,next=0;
