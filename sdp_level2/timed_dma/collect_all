@@ -1,0 +1,21 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"/..
+if (($#==0)); then
+ ids=$(ssh -i "$HOME/.ssh/id_rsa_132" -o BatchMode=yes -o IdentitiesOnly=yes -p 2222 yanjiarun@10.128.157.132 "cd sdp_nm37_w16/timed_dma/results && ls -1 | sort | tail -3")
+ mapfile -t boots <<<"$ids"
+else
+ boots=("$@")
+fi
+[[ ${#boots[@]} == 3 ]] || { echo 'Expected three run IDs';exit 1; }
+dest=$(mktemp -d build/timed_dma/analysis.XXXXXX)
+dirs=()
+for id in "${boots[@]}"; do
+ [[ $id =~ ^[0-9]{8}T[0-9]{6}Z-[0-9]+$ ]] || exit 1
+ bash timed_dma/collect "$id" | tee "$dest/$id.log"
+ result=$(sed -n 's|^Verified \(.*\)/timed_summary.csv$|\1|p' "$dest/$id.log")
+ [[ -n $result ]] || exit 1
+ dirs+=("$result")
+done
+python3 timed_dma/compare.py "${dirs[@]}" | tee "$dest/three_boot.csv"
+echo "$dest/three_boot.csv"
