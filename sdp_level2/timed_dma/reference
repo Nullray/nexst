@@ -1,0 +1,9 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"/..
+root=$PWD
+mkdir -p build/timed_dma/reference
+cd build/timed_dma/reference
+sha256sum "$root/build/paper/sim/VNanhuSDP" "$root/build/fsnvme16/ref/trace.hex" >inputs.sha256
+timeout 420 "$root/build/paper/sim/VNanhuSDP" +loadmem="$root/build/fsnvme16/ref/trace.hex" +mm_useHardwareDefaultRuntimeSettings_0 +mm_readLatency_0=30 +mm_writeLatency_0=30 +service=1000 +flow=0 +dma_gap=0 +irq_delay=20 >run.log 2>&1
+grep -E 'NVME_READ|NVME_CQ q=1|TEST_REPORT|PASSED' run.log
