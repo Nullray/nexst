@@ -150,6 +150,9 @@ localparam MMIO_COMPARE = 4'd5;
 localparam MMIO_REDUCE = 4'd6;
 localparam MMIO_SELECT = 4'd7;
 localparam MMIO_DISPATCH = 4'd8;
+// Unsupported AXI4 bursts still own all ARLEN/AWLEN + 1 transfers.
+localparam MMIO_DROP_RD = 4'd9;
+localparam MMIO_DROP_WR = 4'd10;
 
 reg [31:0] seq_counter;
 
@@ -165,6 +168,10 @@ reg [31:0] mbx_bar_resp_data_lo, mbx_bar_resp_data_hi;
 reg [31:0] mbx_bar_resp_seq, mbx_bar_resp_ctrl;
 reg        mbx_bar_resp_toggle_seen;
 reg        mbx_bar_resp_pending;
+// Software stages response fields, then publishes them with the control
+// toggle. Never consume fields from an unpublished, partially updated reply.
+reg [31:0] published_resp_data_lo, published_resp_data_hi;
+reg [31:0] published_resp_seq, published_resp_ctrl;
 reg        mbx_aw_pending;
 reg [31:0] mbx_awaddr_hold;
 reg        mbx_w_pending;
@@ -187,6 +194,7 @@ reg [31:0] ecam_wdata_hold;
 reg [3:0]  ecam_wstrb_hold;
 
 reg [3:0]  mmio_state;
+reg [7:0]  mmio_drop_left;
 reg [31:0] mmio_active_seq;
 reg [31:0] mmio_active_flags;
 reg [31:0] mmio_active_off;
@@ -272,9 +280,10 @@ assign s_mbx_axi_arready = !rst && !s_mbx_axi_rvalid;
 assign s_mmio_axi_awready = !rst && (mmio_state == MMIO_IDLE) &&
                             !s_mmio_axi_bvalid && !s_mmio_axi_rvalid && !m_axis_c2h_tvalid &&
                             !mmio_aw_pending;
-assign s_mmio_axi_wready  = !rst && (mmio_state == MMIO_IDLE) &&
+assign s_mmio_axi_wready  = !rst && ((mmio_state == MMIO_DROP_WR) ||
+                           ((mmio_state == MMIO_IDLE) &&
                             !s_mmio_axi_bvalid && !m_axis_c2h_tvalid &&
-                            !mmio_w_pending;
+                            !mmio_w_pending));
 assign s_mmio_axi_arready = !rst && (mmio_state == MMIO_IDLE) &&
                             !s_mmio_axi_rvalid && !s_mmio_axi_bvalid && !m_axis_c2h_tvalid &&
                             !mmio_aw_pending && !mmio_w_pending &&
@@ -533,6 +542,10 @@ always @(posedge clk) begin
         mbx_bar_resp_ctrl <= 32'd0;
         mbx_bar_resp_toggle_seen <= 1'b0;
         mbx_bar_resp_pending <= 1'b0;
+        published_resp_data_lo <= 32'd0;
+        published_resp_data_hi <= 32'd0;
+        published_resp_seq <= 32'd0;
+        published_resp_ctrl <= 32'd0;
         mbx_aw_pending <= 1'b0;
         mbx_awaddr_hold <= 32'd0;
         mbx_w_pending <= 1'b0;
@@ -553,6 +566,7 @@ always @(posedge clk) begin
         ecam_wdata_hold <= 32'd0;
         ecam_wstrb_hold <= 4'd0;
         mmio_state <= MMIO_IDLE;
+        mmio_drop_left <= 8'd0;
         mmio_active_seq <= 32'd0;
         mmio_active_flags <= 32'd0;
         mmio_active_off <= 32'd0;
@@ -621,6 +635,15 @@ always @(posedge clk) begin
         if (s_mmio_axi_rvalid && s_mmio_axi_rready) begin
             s_mmio_axi_rvalid <= 1'b0;
             if (mmio_state == MMIO_WAIT_RD) mmio_state <= MMIO_IDLE;
+            if (mmio_state == MMIO_DROP_RD) begin
+                if (mmio_drop_left == 0) begin
+                    mmio_state <= MMIO_IDLE;
+                end else begin
+                    mmio_drop_left <= mmio_drop_left - 1'b1;
+                    s_mmio_axi_rlast <= (mmio_drop_left == 1);
+                    s_mmio_axi_rvalid <= 1'b1;
+                end
+            end
         end
         if (bar_done_pending && !m_axis_c2h_tvalid) begin
             send_packet(PKT_BAR_WRITE_DONE, bar_done_flags,
@@ -757,6 +780,10 @@ always @(posedge clk) begin
                 if (mbx_wdata_hold[2] != mbx_bar_resp_toggle_seen) begin
                     mbx_bar_resp_toggle_seen <= mbx_wdata_hold[2];
                     mbx_bar_resp_pending <= 1'b1;
+                    published_resp_data_lo <= mbx_bar_resp_data_lo;
+                    published_resp_data_hi <= mbx_bar_resp_data_hi;
+                    published_resp_seq <= mbx_bar_resp_seq;
+                    published_resp_ctrl <= mbx_wdata_hold & BAR_RESP_CTRL_VALID_MASK;
                 end
             end
             12'h04c: mbx_bar_resp_data_hi <= mbx_wdata_hold;
@@ -786,10 +813,20 @@ always @(posedge clk) begin
             mmio_awsize_hold <= s_mmio_axi_awsize;
         end
         if (s_mmio_axi_wvalid && s_mmio_axi_wready) begin
-            mmio_w_pending <= 1'b1;
-            mmio_wdata_hold <= s_mmio_axi_wdata;
-            mmio_wstrb_hold <= s_mmio_axi_wstrb;
-            mmio_wlast_hold <= s_mmio_axi_wlast;
+            if (mmio_state == MMIO_DROP_WR) begin
+                // The first beat was buffered before route lookup. Drain the
+                // remaining AWLEN beats before exposing the error response.
+                mmio_drop_left <= mmio_drop_left - 1'b1;
+                if (mmio_drop_left == 1) begin
+                    s_mmio_axi_bvalid <= 1'b1;
+                    mmio_state <= MMIO_WAIT_WR;
+                end
+            end else begin
+                mmio_w_pending <= 1'b1;
+                mmio_wdata_hold <= s_mmio_axi_wdata;
+                mmio_wstrb_hold <= s_mmio_axi_wstrb;
+                mmio_wlast_hold <= s_mmio_axi_wlast;
+            end
         end
         if (mmio_state == MMIO_IDLE && mmio_aw_pending && mmio_w_pending &&
             !s_mmio_axi_bvalid && !s_mmio_axi_rvalid && !m_axis_c2h_tvalid &&
@@ -875,11 +912,14 @@ always @(posedge clk) begin
                     route_error_count <= route_error_count + 1'b1;
                     route_error_last_addr <= mmio_awaddr_hold;
                 end
-                s_mmio_axi_bresp <= (lookup_count > 2'd1) ?
+                s_mmio_axi_bresp <= (lookup_count > 2'd1 ||
+                                    mmio_awlen_hold != 0 || !mmio_wlast_hold ||
+                                    axsize_to_pkt_size(mmio_awsize_hold) == 0) ?
                                     AXI_SLVERR : AXI_OKAY;
-                s_mmio_axi_bvalid <= 1'b1;
+                s_mmio_axi_bvalid <= (mmio_awlen_hold == 0);
                 mmio_active_done_req <= 1'b0;
-                mmio_state <= MMIO_WAIT_WR;
+                mmio_drop_left <= mmio_awlen_hold;
+                mmio_state <= (mmio_awlen_hold == 0) ? MMIO_WAIT_WR : MMIO_DROP_WR;
             end
 
           end else begin
@@ -907,27 +947,29 @@ always @(posedge clk) begin
                     route_error_last_addr <= lookup_addr;
                 end
                 s_mmio_axi_rdata <= {4{32'hffff_ffff}};
-                s_mmio_axi_rresp <= (lookup_count > 2'd1) ?
+                s_mmio_axi_rresp <= (lookup_count > 2'd1 || lookup_len != 0 ||
+                                    axsize_to_pkt_size(lookup_size) == 0) ?
                                     AXI_SLVERR : AXI_OKAY;
-                s_mmio_axi_rlast <= 1'b1;
+                s_mmio_axi_rlast <= (lookup_len == 0);
                 s_mmio_axi_rvalid <= 1'b1;
-                mmio_state <= MMIO_WAIT_RD;
+                mmio_drop_left <= lookup_len;
+                mmio_state <= MMIO_DROP_RD;
             end
 
           end
         end
 
-        if (mbx_bar_resp_pending && (mbx_bar_resp_seq == mmio_active_seq)) begin
+        if (mbx_bar_resp_pending && (published_resp_seq == mmio_active_seq)) begin
             if (mmio_state == MMIO_WAIT_WR && !s_mmio_axi_bvalid) begin
-                s_mmio_axi_bresp <= mbx_bar_resp_ctrl[1:0];
+                s_mmio_axi_bresp <= published_resp_ctrl[1:0];
                 s_mmio_axi_bvalid <= 1'b1;
-                mmio_active_done_req <= mbx_bar_resp_ctrl[3];
+                mmio_active_done_req <= published_resp_ctrl[3];
                 mbx_bar_resp_pending <= 1'b0;
             end else if (mmio_state == MMIO_WAIT_RD && !s_mmio_axi_rvalid) begin
                 s_mmio_axi_rdata <= place_rlane64(mmio_active_addr,
-                                                   mbx_bar_resp_data_lo,
-                                                   mbx_bar_resp_data_hi);
-                s_mmio_axi_rresp <= mbx_bar_resp_ctrl[1:0];
+                                                   published_resp_data_lo,
+                                                   published_resp_data_hi);
+                s_mmio_axi_rresp <= published_resp_ctrl[1:0];
                 s_mmio_axi_rlast <= 1'b1;
                 s_mmio_axi_rvalid <= 1'b1;
                 mbx_bar_resp_pending <= 1'b0;
