@@ -1,0 +1,26 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"/..
+d=build/timed_dma/sim
+mkdir -p "$d"
+exec 7>"$d/lock"; flock -n 7
+trap 'echo "$?" >"$d/exit"' EXIT
+echo running >"$d/exit"
+cp timed_dma/{driver.cc,writer.h,controller.h} "$d/"
+if [[ ${1:-} == incremental ]];then
+ cmp build/timed_dma/FireSim-generated.sv "$d/FireSim-generated.sv"
+ make -j8 -C "$d/VNanhuSDP.csrc" -f Vemul.mk
+else
+cp build/timed_dma/FireSim-generated.sv build/fsnvme16/{FireSim-generated.const.h,FireSim-generated.const.vh,FireSim-generated.defines.vh,AbstractClockGate.v} "$d/"
+make -C "$PWD/vendor/firesim/sim/midas/src/main/cc" -j16 verilator PLATFORM=nm37 DRIVER_NAME=NanhuSDP GEN_DIR="$PWD/$d" GEN_FILE_BASENAME=FireSim-generated DRIVER="$PWD/$d/driver.cc" CXXFLAGS="-DPROTOCOL_TEST -I$PWD/host -I$PWD/$d -O0" OPT_FAST=-O0 OPT_SLOW=-O0 VERILATOR_FLAGS="-Wno-fatal -Wno-WIDTH -Wno-PINMISSING -Wno-UNOPTFLAT -Wno-TIMESCALEMOD --output-split 28000 -j 12"
+fi
+for profile in 1:1:1 2:1:1 4:1:1 8:1:1 16:1:1 8:2:1 16:2:1 4:16:4 16:1:16 16:1:64;do
+ IFS=: read -r w b p <<<"$profile"
+ dir=$d/w${w}b${b}p${p}
+ mkdir -p "$dir"
+ (cd "$dir"; timeout 420 ../VNanhuSDP +loadmem="$OLDPWD/build/fsnvme16/ref/trace.hex" +mm_useHardwareDefaultRuntimeSettings_0 +mm_readLatency_0=30 +mm_writeLatency_0=30 +service=1000 +dma_gap=0 +window=$w +burst=$b +period=$p >run.log 2>&1;grep -F '*** PASSED ***' run.log;grep '^WRITER ' run.log) &
+ ids+=("$!")
+done
+rc=0
+for pid in "${ids[@]}";do wait "$pid" || rc=1;done
+exit "$rc"
