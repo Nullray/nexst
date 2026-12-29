@@ -1,0 +1,28 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"/..
+d=build/timed_dma
+base=build/fsnvme16/nm37_nociv_timing
+mkdir -p "$d"
+exec 8>"$d/bit.lock"
+flock -n 8
+echo $$ >"$d/pid"
+echo running >"$d/exit"
+trap 'echo "$?" >"$d/exit"' EXIT
+echo preflight >"$d/stage"
+sha256sum -c build/paper/inputs.sha256 --quiet
+test "$(cat "$d/sim/exit")" = 0
+cmp "$d/sim/FireSim-generated.sv" "$d/FireSim-generated.sv"
+for f in driver.cc controller.h writer.h;do cmp timed_dma/"$f" "$d/sim/$f";done
+python3 timed_dma/check_sim.py
+bash timed_dma/test
+tclsh tests/link_guard.tcl
+cp "$base"/{pipe.sv,role_top.sv,shell.dcp} "$d/"
+sed -e "1cset root [list $PWD]" -e "s|$base|$d|g;s|build/fsnvme16/FireSim-generated.sv|$d/FireSim-generated.sv|" "$base/build.tcl" >"$d/build.tcl"
+sed "s|$base|$d|g" "$base/link.tcl" >"$d/link.tcl"
+sha256sum timed_dma/{stage.svh,generate.py,engine.sv,target.svh,bridge_tb.sv,test_writer.cpp} "$d"/{FireSim-generated.sv,build.tcl,link.tcl,pipe.sv,role_top.sv,shell.dcp} nm37/{guard.tcl,floorplan.xdc,synth.xdc} nvme/remote132/timing/implement.tcl >"$d/inputs.sha256"
+(cd "$d"; /opt/Xilinx_2020.2/Vivado/2020.2/bin/vivado -mode batch -source build.tcl -nojournal -log vivado.log)
+test "$(cat "$d/stage")" = done
+sha256sum -c "$d/inputs.sha256"
+test -s "$d/system.ltx"
+sha256sum "$d/system.bit" >"$d/system.bit.sha256"
