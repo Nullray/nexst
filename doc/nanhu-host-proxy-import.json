@@ -106,7 +106,7 @@
     },
     "qemu-mount/hw/misc/scope_fpga_vswitch.c": {
       "original_sha256": "c826fd489d4a329c9b3df0df21db5c59230c7ab5fa53013ed0eb6844e1556543",
-      "current_sha256": "7cfb7d953917de3c236f16c88b41e40ad16a7d9497b127fe89bf1d539be776d0"
+      "current_sha256": "41b592d4da229c38681c73751aea365abedb26d449b8e473adc0f7eb52b85fe3"
     },
     "qemu-mount/hw/misc/scope_fpga_vswitch_igb_backend.c": {
       "original_sha256": "40fc21dd72259f1c84548e1c27a40945fe40aeffe31b5fe46a8cd2811c4a790c",
