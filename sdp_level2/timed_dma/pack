@@ -1,0 +1,24 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"/..
+mode=timed
+d=build/timed_dma/kit
+mkdir -p "$d"
+exec 8>"$d.lock"; flock -n 8
+g=build/fsnvme16
+sha256sum -c linux/images.sha256 "$g/nm37_nociv_timing/inputs.sha256" --quiet
+cp timed_dma/{controller.h,driver.cc,writer.h,suite.h,instrument.h} "$d/"
+python3 timed_dma/plan.py "$d" "$mode"
+TARGET_HZ=50000000 python3 linux/tools/image.py fsnvme "$d" --pause132
+python3 - "$d" <<'PY'
+from pathlib import Path
+import subprocess,sys
+d=Path(sys.argv[1])
+data=(d/'linux.bin').read_bytes()
+guest=(d/'pause_guest.sh').read_bytes()
+assert guest in data and b'--readonly' in guest
+subprocess.run(['busybox','sh','-n'],input=b'case x in\n'+guest+b'\nesac\n',check=True)
+PY
+g++ -std=c++20 -O1 -Wall -Werror -static -DSDP_SUITE132 -DSDP_PAUSE -I"$d" -Ihost -Invme -I"$g" -Ivendor/firesim/sim/midas/src/main/cc "$d/driver.cc" "$g/mmio.cc" build/NanhuSDP/{main,entry}.o build/NanhuSDP/{core,bridges}/*.o -lpthread -lgmp -lrt -o "$d/bar"
+cp nvme/remote132/{control.py,program.tcl,selftest.py} nm37/pci.py timed_dma/{device.py,plan.py,check.py,run.sh,verify132.py} "$d"
+(cd "$d"; bash -n run.sh; python3 selftest.py; sha256sum bar linux.hex mode target_hz control.py program.tcl verify132.py selftest.py pci.py device.py plan.py check.py run.sh >software.sha256)
