@@ -10,6 +10,11 @@ if [[ ! -d "$qemu_root/.git" ]]; then
     git -C "$qemu_root" checkout --detach "$published"
 fi
 current=$(git -C "$qemu_root" rev-parse HEAD)
+sync_patch="$repo_root/tools/host/patches/nm37-exit-handoff.patch"
+if git -C "$qemu_root" apply --reverse --check "$sync_patch" 2>/dev/null; then
+    echo "NM37 xHCI handoff and 82580 drain already installed."
+    exit 0
+fi
 case "$current" in
     "$baseline"|"$published")
         patch_file="$repo_root/tools/host/patches/qemu-host-proxy.patch" ;;
@@ -27,3 +32,5 @@ else
     echo "QEMU edits differ from the saved xHCI patch; inspect before applying." >&2
     exit 1
 fi
+git -C "$qemu_root" apply --check "$sync_patch"
+git -C "$qemu_root" apply "$sync_patch"
