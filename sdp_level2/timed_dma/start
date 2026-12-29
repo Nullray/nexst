@@ -1,0 +1,20 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"/..
+umask 077
+batch=$(mktemp -d build/timed_dma/board.XXXXXXXX)
+echo "Batch $batch"
+kit=build/timed_dma/kit
+(cd "$kit" && sha256sum -c software.sha256 hardware.sha256 --quiet)
+expected=$(cd "$kit" && sha256sum hardware.sha256 software.sha256 | sha256sum | cut -d' ' -f1)
+rc=0
+ssh -tt -i "$HOME/.ssh/id_rsa_132" -o BatchMode=yes -o IdentitiesOnly=yes -o ServerAliveInterval=15 -p 2222 yanjiarun@10.128.157.132 \
+ "cd sdp_nm37_w16/timed_dma && test \"\$(sha256sum hardware.sha256 software.sha256 | sha256sum | cut -d' ' -f1)\" = '$expected' && bash run.sh" | tee "$batch/launch.log" || rc=$?
+mapfile -t boots < <(tr -d '\r' <"$batch/launch.log" | sed -nE 's|^exit=0 .*/results/([0-9]+T[0-9]+Z-[0-9]+)/run.log$|\1|p')
+printf '%s\n' "${boots[@]}" >"$batch/boots"
+if [[ $rc == 0 && ${#boots[@]} == 3 ]];then
+  bash timed_dma/collect_all "${boots[@]}" | tee "$batch/analysis.log"
+else
+  echo "Incomplete batch, see $batch/launch.log"
+  exit 1
+fi
