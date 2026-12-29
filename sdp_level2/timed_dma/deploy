@@ -1,0 +1,23 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"/..
+root=build/timed_dma
+d=$root/kit
+exec 8>"$d.lock";flock -n 8
+remote=(ssh -i "$HOME/.ssh/id_rsa_132" -o BatchMode=yes -o IdentitiesOnly=yes -p 2222 -o ConnectTimeout=15 yanjiarun@10.128.157.132)
+tag=timed-dma-$(date -u +%Y%m%dT%H%M%SZ)-$$
+
+ while [[ $(cat "$root/exit") == running ]]; do kill -0 "$(cat "$root/pid")"; sleep 60;done
+ [[ $(cat "$root/exit") == 0 && $(cat "$root/stage") == done && $(cat "$root/sim/exit") == 0 ]]
+ sha256sum -c "$root/inputs.sha256" "$root/system.bit.sha256" --quiet
+ cmp "$root/FireSim-generated.sv" "$root/sim/FireSim-generated.sv"
+ cp "$root/system.bit" "$d/"
+ grep -m1 -A2 'WNS(ns)' "$root/timing.rpt" >"$d/timing.txt"
+ (cd "$d"; sha256sum system.bit timing.txt >hardware.sha256)
+cd "$d"
+sha256sum -c software.sha256 hardware.sha256 --quiet
+python3 -c 'import control;control.bit_check(control.HERE/"system.bit")'
+mapfile -t names < <(awk '{print $2}' software.sha256 hardware.sha256)
+"${remote[@]}" "test \$(hostname) = debian-qdma-dev && cd sdp_nm37_w16 && mkdir $tag"
+tar czf - "${names[@]}" software.sha256 hardware.sha256 | "${remote[@]}" "cd sdp_nm37_w16/$tag && tar xzf -"
+"${remote[@]}" "set -e; cd sdp_nm37_w16/$tag; sha256sum -c software.sha256 hardware.sha256 --quiet; python3 -I control.py inspect; python3 selftest.py; cd ..; ln -s $tag $tag.link; mv -Tf $tag.link timed_dma; echo STAGED $tag"
