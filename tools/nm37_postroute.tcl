@@ -1,13 +1,15 @@
 # Vivado -mode batch -source tools/nm37_postroute.tcl -tclargs route.dcp NEW_DIR
 # Independent trial. No original checkpoint, bitstream or constraints are changed.
 if {$argc != 2} {error "expected routed checkpoint and a new output directory"}
-set src [file normalize [lindex $argv 0]]
-set out [file normalize [lindex $argv 1]]
-if {![file isfile $src] || [file exists $out]} {error "missing input or output exists"}
-file mkdir $out
-cd $out
-set_param general.maxThreads 8
-open_checkpoint $src
+if {![info exists nm37_design_open]} {
+    set src [file normalize [lindex $argv 0]]
+    set out [file normalize [lindex $argv 1]]
+    if {![file isfile $src] || [file exists $out]} {error "missing input or output exists"}
+    file mkdir $out
+    cd $out
+    set_param general.maxThreads 8
+    open_checkpoint $src
+}
 proc metrics {name} {
     report_timing_summary -delay_type min_max -report_unconstrained -file $name.rpt
     report_route_status -file $name.route
