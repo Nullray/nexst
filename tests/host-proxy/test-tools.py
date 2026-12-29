@@ -82,12 +82,12 @@ class IntegrationChecks(unittest.TestCase):
         with self.assertRaises(ValueError):
             CONFIG.add_usb({"version": 1, "devices": [{}] * 13}, "ffff:00:02.0")
 
-    def test_original_backend_bytes(self):
+    def test_nm37_backend_bytes(self):
         manifest = json.loads((ROOT / "doc/nanhu-host-proxy-import.json").read_text())
         for group in ("unchanged_qemu", "unchanged_hardware"):
             for name, digest in manifest[group].items():
                 self.assertEqual(hashlib.sha256((ROOT / name).read_bytes()).hexdigest(), digest)
-        for name, record in manifest.get("modified_qemu", {}).items():
+        for name, record in {**manifest["modified_qemu"], **manifest["modified_hardware"]}.items():
             self.assertEqual(hashlib.sha256((ROOT / name).read_bytes()).hexdigest(),
                              record["current_sha256"])
 
