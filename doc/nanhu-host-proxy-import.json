@@ -41,16 +41,12 @@
     "Reuse existing NIC backend and configuration without changes"
   ],
   "unchanged_qemu": {
-    "qemu-mount/hw/misc/scope_fpga_vswitch.c": "c826fd489d4a329c9b3df0df21db5c59230c7ab5fa53013ed0eb6844e1556543",
-    "qemu-mount/hw/misc/scope_fpga_vswitch_igb_backend.c": "40fc21dd72259f1c84548e1c27a40945fe40aeffe31b5fe46a8cd2811c4a790c",
     "qemu-mount/hw/misc/scope_fpga_vswitch_ixgbe_backend.c": "5db1b0c7141e0cbbd6ce8fa39993fc9648f1738c896e1e7b06b8cbc19eaa0ac0"
   },
   "unchanged_hardware": {
     "nanhu-g/fpga/wrapper/proto.tcl": "fec98d90ddcfeb26e80c14cb05bdfebfce7939cdb2bad299cc043df62663de13",
     "nanhu-g/fpga/sources/wrapper/role_top_proto.v": "71e494d665c0fa47c35e4def713d826c9b400ab092bf245403c7fda5b880b36e",
     "nanhu-g/hardware/xs-gen/src/main/scala/system/SoC.scala": "f5a41a553daef02a9eb6198b2387418980258ed2b8dbea4f59520427197bb6ec",
-    "shell/nm37_vu37p/fpga/scripts/xiangshan.tcl": "3c335150c6e7cf9c9c8b29a029ad158b5ee08bf0d5368e1a1defade39c44e2d6",
-    "shell/nm37_vu37p/fpga/sources/hdl/recorder/virtual_pcie_switch_proxy.v": "527a959fd056da2c1e15b262602aa7c413a6fd34c3fc06cb43eaaddd749f7efa",
     "shell/nm37_vu37p/fpga/sources/hdl/recorder/axi_alias_attr_bridge.v": "5db249909bb693713c650d456d44d5e4a1bfe61281e4e72a97dd9d6ba03a8aa3",
     "nanhu-g/software/dt/XSTop_vpcie.dts": "ff1e6c7dcbe920c97c0c36ffcfab4bb5cb057cb45e73670aa52002959086b791"
   },
@@ -104,8 +100,27 @@
   "modified_qemu": {
     "qemu-mount/hw/misc/scope_fpga_vswitch_xhci_backend.c": {
       "original_sha256": "9f43d86ad9298fc547338b7efdb7203a704b82bc0d33054a88b664775e649843",
-      "current_sha256": "d5659073e88c6f28fe9fa7eb4aca8cb46777fa8751f4f9672ffa93ec7ab0cd2f",
-      "reason": "2026-10-13/14: gate ordinary legacy INTx by RUN/HCHalted, reject all-ones reads, preserve HSE/HCE interrupts, report failed doorbell/DMA shutdown causes, and trace DONE/commit ordering; no proxy event/status ACK"
+      "current_sha256": "218bbc8c764098f77c3c29c3dee7191dc1bca1c39d42559f267b252ffaa2917c",
+      "reason": "2026-10-13/14: gate ordinary legacy INTx by RUN/HCHalted, reject all-ones reads, preserve HSE/HCE interrupts, report failed doorbell/DMA shutdown causes, and trace DONE/commit ordering; no proxy event/status ACK",
+      "pre_sync_sha256": "d5659073e88c6f28fe9fa7eb4aca8cb46777fa8751f4f9672ffa93ec7ab0cd2f"
+    },
+    "qemu-mount/hw/misc/scope_fpga_vswitch.c": {
+      "original_sha256": "c826fd489d4a329c9b3df0df21db5c59230c7ab5fa53013ed0eb6844e1556543",
+      "current_sha256": "7cfb7d953917de3c236f16c88b41e40ad16a7d9497b127fe89bf1d539be776d0"
+    },
+    "qemu-mount/hw/misc/scope_fpga_vswitch_igb_backend.c": {
+      "original_sha256": "40fc21dd72259f1c84548e1c27a40945fe40aeffe31b5fe46a8cd2811c4a790c",
+      "current_sha256": "9365addc387a8fd9efe8d44444accc2ebc5b133acdf52cbf21bd6b253753f57e"
+    }
+  },
+  "modified_hardware": {
+    "shell/nm37_vu37p/fpga/scripts/xiangshan.tcl": {
+      "original_sha256": "3c335150c6e7cf9c9c8b29a029ad158b5ee08bf0d5368e1a1defade39c44e2d6",
+      "current_sha256": "a182928ef45554e898576cb6d10a9095bdcc40719019239e0b5fdbc68be53c74"
+    },
+    "shell/nm37_vu37p/fpga/sources/hdl/recorder/virtual_pcie_switch_proxy.v": {
+      "original_sha256": "527a959fd056da2c1e15b262602aa7c413a6fd34c3fc06cb43eaaddd749f7efa",
+      "current_sha256": "55b3d1028e07dedd3ad93ba1c68adcda50f37a2defabb0b4f6f9f059b3e98b04"
     }
   }
 }
