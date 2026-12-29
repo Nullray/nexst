@@ -52,10 +52,7 @@ cat build/nanhu-host/backends-usb-only.json
 **启动前检查正在加载的驱动。** 仅修改 QEMU 路径或重新绑定 PCI function 不会替换内核里的 XDMA 模块。下面两个版本必须相同；不相同时先完成文末的驱动切换，暂停第 2–5 步：
 
 ```bash
-USB_XDMA_EXPECTED=$(modinfo -F srcversion "$USB_REPO/build/usb-dma32-driver/linux-kernel/xdma/xdma.ko")
-USB_XDMA_LOADED=$(cat /sys/module/xdma/srcversion)
-printf 'loaded=%s\nexpected=%s\n' "$USB_XDMA_LOADED" "$USB_XDMA_EXPECTED"
-test -n "$USB_XDMA_EXPECTED" && test "$USB_XDMA_LOADED" = "$USB_XDMA_EXPECTED"
+yyy
 ```
 
 2026-10-13 的 `20261013-120931` 实验使用新 QEMU，但仍加载旧模块 `E8D778DA2B4752B55C46541`，因此仍发生 doorbell `seq=527` 的 DONE 超时。该轮内核只打印旧的 `cyclic DMA started on C2H channel 1!`，尚未出现新模块的 `1024 slots, 64 bytes/slot`；这轮不能作为接收环修复后的物理验收。
@@ -71,21 +68,39 @@ sudo fuser -v /dev/xdma0_user /dev/xdma0_control /dev/xdma0_bypass \
 
 **2．检查桥窗口与主机存储使用情况。**
 
-history 曾修正 `29:01.0` 的 prefetchable window。当前只读核验值为下表，覆盖现有 BAR2，所以无需重新执行历史中的 `setpci ...=...`。
+history 曾修正 `29:01.0` 的 prefetchable window。重启、重新下载 FPGA 或 remove/rescan 后，应重新读取实际配置寄存器；`lspci` 的窗口摘要及 sysfs `resource` 可能仍显示内核缓存的分配范围，不能单独证明桥正在转发 BAR2。
 
 ```bash
 setpci -s 0000:29:01.0 PREF_MEMORY_BASE PREF_MEMORY_LIMIT \
   PREF_BASE_UPPER32 PREF_LIMIT_UPPER32
 ```
 
-| 寄存器 | 当前值 |
+| 寄存器 | 覆盖上述 BAR2 时的期望值 |
 |---|---|
 | PREF_MEMORY_BASE | `0001` |
 | PREF_MEMORY_LIMIT | `fff1` |
 | PREF_BASE_UPPER32 | `00002080` |
 | PREF_LIMIT_UPPER32 | `00002083` |
 
-若读到的窗口无法覆盖本次 BAR2，停止启动并核对资源分配；这组值跟随本轮 BAR 地址，不能固定用于下一次枚举。
+这组值跟随本轮 BAR 地址，不能固定用于下一次枚举。可用以下脚本检查实际 BAR2、其直接上游桥和窗口寄存器；默认只读，窗口关闭时返回非零退出码：
+
+```bash
+python3 /home/yanjiarun/nexst_usb/tools/repair_usb_bar2_bridge.py
+```
+
+2026-10-14 重新下载 FPGA 后，现场寄存器为 `fff1 / 0001 / 00000000 / 00000000`，实际窗口 base=`0xfff00000`、limit=`0x000fffff`，base 大于 limit，窗口关闭；内核缓存仍显示 `0x208000000000..0x2083ffffffff`。此时 bootrom 的 BAR0 校验能通过，而 BAR2 raw DDR 的两处读回均为 `ffffffff`。这能解释本轮镜像校验失败，但恢复窗口后仍需验证新下载设计的 DDR 通路。
+
+该轮用户随后执行恢复脚本，实际窗口已恢复为 `0x208000000000..0x2083ffffffff`，reset 读回为 `1`；再次只读检查也通过。记录见 [桥窗口恢复日志](../build/nanhu-host/usb-bar2-bridge-20261014-081347-815013.json)。这一步完成了桥窗口修复，DDR 镜像读回和 USB 枚举仍需重新验收。
+
+若脚本确认是上述“窗口关闭、内核已有匹配分配”的情况，先完成旧实验停机和存储卸载，再完成第 3 步，使香山保持 reset、B650 未绑定且 BusMaster 关闭。随后执行：
+
+```bash
+sudo python3 /home/yanjiarun/nexst_usb/tools/repair_usb_bar2_bridge.py --repair
+```
+
+脚本按本轮 BAR2 分配计算窗口，仅恢复 FPGA 直接上游桥的四个 prefetchable 配置寄存器。它检查桥下没有其他设备、实际 BAR2 与缓存分配一致、reset 读回为 `1`、B650 未绑定且 DMA 已关闭；窗口已正确时不写。它先保存 JSON，保持窗口关闭直到最后一步写入 limit 高位，并检查读回；写入失败尝试恢复原关闭窗口。它不复位、启动香山或改写 DDR，也不重新枚举 PCI。实际窗口已开启但分配不匹配时停止，不自动改变分配。
+
+必须看到 `PASS: actual bridge window now covers BAR2` 后，再检查 QEMU 是否仍正常运行，重新执行第 5 步**装载及校验镜像**；旧的 posted writes 可能已丢失，不能只恢复窗口就手动释放 reset。若窗口已正确但仍读回全 1，保留 reset，记录本轮 bitstream 路径，并检查下载的 BAR/AXI 映射、DDR 时钟和 MIG 校准。
 
 ```bash
 lsusb -t
@@ -115,7 +130,20 @@ fi
 test ! -L /sys/bus/pci/devices/0000:c2:00.0/driver
 ```
 
-只解绑 `c2:00.0`。该操作不需要 remove NM37，也不需要 rescan PCI 总线。
+只解绑 `c2:00.0`。该操作不需要 remove NM37，也不需要 rescan PCI 总线。验证解绑：
+
+```bash
+if [ -L /sys/bus/pci/devices/0000:c2:00.0/driver ]; then
+  readlink -f /sys/bus/pci/devices/0000:c2:00.0/driver
+  echo '仍有主机驱动绑定；停止启动。'
+else
+  echo 'B650 已解绑主机驱动。'
+fi
+lspci -Dnnk -s 0000:c2:00.0
+setpci -s 0000:c2:00.0 COMMAND
+```
+
+解绑后 `lspci` 不应显示 `Kernel driver in use`；仍显示 `Kernel modules: xhci_pci` 是正常的，它仅列出能支持该设备的模块，不表示已绑定。交接前 `Mem+ BusMaster-` 与现场 COMMAND=`0402` 相符，表示 MMIO 解码开启、DMA 发起权限关闭；QEMU/guest 后续会在初始化时使能 DMA。`Capabilities: <access denied>` 是普通用户读取扩展配置空间的权限提示，不是解绑失败。解绑成功只是所有权交接的一步，USB 端到端成功仍需第 6 步的枚举和文件读取。
 
 **4．启动 QEMU 代理（主机终端 B）。**
 
@@ -147,6 +175,8 @@ tail -n 60 "$USB_SESSION/qemu.log"
 保持终端 B 的 QEMU 运行。在 `tools/proto` 目录执行 history 的装载命令：
 
 ```bash
+cd /home/yanjiarun/nexst_usb
+export USB_REPO="$PWD"
 source /home/yanjiarun/nexst_usb/build/usb-experiment-current.env
 cd "$USB_REPO/tools/proto"
 set -o pipefail
@@ -156,7 +186,7 @@ sudo env -u GUEST_DDR_SIZE bash -e ./load_and_run_5.sh xdma0 \
   2>&1 | tee "$USB_SESSION/guest-uart.log"
 ```
 
-`env -u GUEST_DDR_SIZE` 沿用 history，避免继承旧终端中的限制值。当前脚本已修正大小判断，且本次 payload 小于脚本单次装载的 256 MiB 上限。
+`usb-experiment-current.env` 导出 `USB_REPO`、`USB_QEMU`、`USB_SESSION`，不设置 `GUEST_DDR_SIZE`；source 后 `env | grep GUEST_DDR_SIZE` 没有输出是正常的。`env -u GUEST_DDR_SIZE` 沿用 history，避免继承旧终端中的限制值。当前脚本已修正大小判断，且本次 payload 小于脚本单次装载的 256 MiB 上限。
 
 脚本会再次保持 reset、装载 bootrom、通过 raw DDR 偏移 `0x80000000` 装载 payload、校验三个首字，再释放 reset 并进入 UART。当前镜像预期：
 
@@ -331,6 +361,42 @@ ninja -j8 qemu-system-x86_64
 迁移后已通过 [本地软件回归](../build/software-logs/usb-local-migration-tests.log)：7 项工具检查、旧/新 xHCI 启动函数、6 项 P2P 清理模拟、11 项生产 QEMU 文件模拟、guest DMA sanitizers 和 DTS 检查；尚未执行新版固件的真实 USB 文件读取。
 
 ## DMA32 接收环修复后的驱动切换
+
+### 主机重启后首次加载
+
+2026-10-14 重启后的检查确认：主机内核仍为 `6.8.0-146-generic`，
+已构建模块的内核版本和 manifest 哈希均匹配；XDMA 尚未加载，NM37
+`0000:2a:00.0` 未绑定驱动，B650 `0000:c2:00.0` 由主机 `xhci_hcd` 管理。
+在该状态下直接加载 USB 报文环修复后的模块：
+
+```bash
+sudo insmod /home/yanjiarun/nexst_usb/build/usb-dma32-driver/linux-kernel/xdma/xdma.ko \
+  interrupt_mode=0 poll_mode=0 enable_st_c2h_credit=0
+```
+
+`interrupt_mode=0` 自动选择中断模式，`poll_mode=0` 使用中断，
+`enable_st_c2h_credit=0` 与已验证的报文环配置一致。
+H2C/C2H timeout 沿用模块的 10 秒默认值。
+首次加载适用于 `/sys/module/xdma` 不存在的情况；下方切换脚本适用于模块已经加载的情况。
+仅加载驱动后，继续按第 1–6 步准备本轮日志、检查资源并启动实验。
+
+加载后检查实际版本、PCI 绑定和设备节点：
+
+```bash
+cat /sys/module/xdma/srcversion
+modinfo -F srcversion /home/yanjiarun/nexst_usb/build/usb-dma32-driver/linux-kernel/xdma/xdma.ko
+cat /sys/module/xdma/parameters/enable_st_c2h_credit
+lspci -Dnnk -s 0000:2a:00.0
+ls -l /dev/xdma0_user /dev/xdma0_control /dev/xdma0_bypass
+```
+
+两次 srcversion 应一致；当前产物是 `8813CBD0853FD1FC9DA7C8A`。
+PCI 应显示 `Kernel driver in use: xdma`，三个 XDMA 节点应存在。
+`insmod` 返回成功也需要做绑定检查：PCI probe 失败时模块可能仍存在，
+但设备未绑定、节点未创建。若有错误或缺节点，查看 `sudo dmesg | tail -n 80`。
+如果重启更新了主机内核，先用 `bash tools/build_usb_dma32_driver.sh` 为新内核重建。
+
+### 已加载模块时切换
 
 新模块已针对当前 `6.8.0-146-generic` 编译到 `build/usb-dma32-driver/linux-kernel/xdma/xdma.ko`，`20261013-123859` 实验确认已经加载。驱动版本一致时无需再次切换，正在运行的实验继续第 6 步即可。需要重新构建时运行 `bash tools/build_usb_dma32_driver.sh`；该脚本仅在隔离目录构建，不安装、不加载模块。
 
