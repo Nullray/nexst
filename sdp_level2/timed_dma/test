@@ -1,0 +1,8 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"/..
+d=build/timed_dma
+verilator --cc --exe --build -j 6 --top-module TimedWriter -Wno-WIDTH --Mdir "$d/engine" -CFLAGS "-std=c++20 -I$PWD/timed_dma" timed_dma/engine.sv "$PWD/timed_dma/test_writer.cpp" >"$d/engine.log"
+"$d/engine/VTimedWriter"
+verilator --binary --timing -Wno-WIDTH -Wno-PINMISSING --top-module tb --Mdir "$d/obj" -j 6 "$d/bridge.sv" timed_dma/bridge_tb.sv >"$d/bridge.log"
+"$d/obj/Vtb"
