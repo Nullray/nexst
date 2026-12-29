@@ -1,0 +1,23 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"/..
+host=yanjiarun@10.128.157.132
+opts=(-i "$HOME/.ssh/id_rsa_132" -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15)
+remote="sdp_nm37_w16/timed_dma/results"
+id=${1:-$(ssh "${opts[@]}" -p 2222 "$host" "cd $remote && ls -1 | sort | tail -1")}
+[[ $id =~ ^[0-9]{8}T[0-9]{6}Z-[0-9]+$ ]] || { echo 'No run found'; exit 1; }
+d="$PWD/build/timed_dma/kit"
+mkdir -p "$d/results"
+out=$(mktemp -d "$d/results/$id.XXXXXX")
+echo "$out"
+ssh "${opts[@]}" -p 2222 "$host" "cd $remote/$id && test -f exit || { echo 'No exit record'; exit 1; }"
+scp -q "${opts[@]}" -P 2222 -r "$host:$remote/$id" "$out/"
+cd "$out/$id"
+cmp software.sha256 "$d/software.sha256"
+cmp hardware.sha256 "$d/hardware.sha256"
+[[ $(cat exit) == 0 ]] || { tail -20 run.log; exit 1; }
+mkdir recheck
+cp console.log memory_stats0.csv recheck/
+python3 -I "$d/check.py" recheck
+for f in timed_summary.csv timed_io.csv runs.csv io.csv summary.csv;do cmp "$f" "recheck/$f";done
+echo "Verified $PWD/timed_summary.csv"
