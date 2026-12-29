@@ -1,0 +1,3394 @@
+diff --git a/location/README.md b/location/README.md
+new file mode 100644
+index 0000000..7b24ab6
+--- /dev/null
++++ b/location/README.md
+@@ -0,0 +1,25 @@
++# 实验一　后端路径与目标时间能否独立改变
++
++在 server48 的 tmux 窗口运行以下命令。
++
++```bash
++cd /home/yanjiarun/nexst_kunminghu_scope/sdp_level2
++bash location/start
++```
++
++默认 remote。先根据提示输入 master15 的 sudo 密码，再输入 132 的 sudo 密码。保持终端连接。只检查远端设备信息可用 `bash location/start inspect`。只读服务启动后等待连接最多 300 秒，实验连接关闭后退出。若未连接，请等该服务超时再试。失败不会回退到 relay。132 上也可直接执行 `cd ~/sdp_nm37_w16/location_master15 && bash master15`，该方式只在 132 保存结果。
++
++- local 使用 132 的 /dev/nvme0n1。peer 使用 10.30.19.15 上的 P4510，核对 hostname、机器标识、PCI 地址 0000:3b:00.0、型号、序列号与分区起点。两边都使用内核 NVMe 驱动，通过只读独占句柄发出 Identify 和 Read。132 通过 SSH Unix socket 直连 master15，server48 仅启动和收集。此路径未使用旧版 RDMA 协议。
++- master15 的 /dev/nvme0n1p1 是 ext4，起始 LBA 2048。仅在空闲时运行。远端只响应起始 LBA 1024、1032、…、1272 的 4 KiB 读，范围 [512,640) KiB。分区已挂载、设备有使用者、存在 holder 或分区重叠时停止。不会卸载分区、写盘、解绑驱动或更改设备权限。
++- 两边各预读 32 笔，测量时每笔实时读盘并与对应预读页校验。每块盘各 384 笔测量。same_content=1 表示两个窗口相同，0 仅支持不同内容条件下的时间对照。固定本地 Identify、管理路径和启动首个 4 KiB 的来宾校验。整段 128 KiB 比对在代理侧进行。不能据此声称完整设备迁移、每笔来宾内存校验或硅后预测。
++- 可选 `bash location/start relay` 是同盘经 server48 往返的控制实验。`bash location/start probe` 仅测试该控制路径。check_link 用于在 132 测试通往 master15 的 SSH 和协议，使用测试报文，不接触真盘。
++
++## 设计与判读
++
++Linux 原生 nvme 驱动、fio io_uring direct、4 KiB 顺序只读、QD1，三轮内分别按固定种子乱序，8 条件 × 32 笔 × 3 轮。FASED 读写延迟 30，最大在途各 16。free 仅放开物理读取期间的 DUT 推进，stop 冻结这段目标时间。off/on 分别设置从取完 SQE 到首个 DMA 发起的最小间隔为 0/30000 目标周期。DMA gap、额外 IRQ 延迟和人工 sleep 都为零。on 只约束最早时间，不保证所有请求恰好该时刻完成。
++
++成功后自动下载到 build/location/results 并重新分析。若下载中断，用 `bash location/collect 实验ID`。132 原始日志在 ~/sdp_nm37_w16/location_master15/results/实验ID。失败时查 run.log 和 console.log。重新打包部署用 `bash location/pack && bash location/deploy`，依赖已有 build/paper/ablate 硬件文件和 FireSim 构建产物。
++
++1. location_io.csv 给出每笔的路径、次序、墙钟读事务时间 wall_ns（含代理通信）、目标时间推进量、首次 DMA、CQ 写应答与通知。fetch_cq 从取完 SQE 计到 CQ DMA 应答，不包含完整 Linux 栈。runs.csv 的 IOPS 是来宾 fio 读数。
++2. pairs.csv 每轮、每一时间配置分别计算 peer 减 local。先确认 wall_ns 确有差异。再看 free/off 下 target_progress 和 fetch_cq 的差异，以及 stop/off 下是否缩小。用 on 检查服务下限本身能否掩盖差异和是否有超期。
++3. interaction.csv 按轮和服务下限给出上述路径差值在 free 与 stop 下的差，即 free 减 stop。以轮为配对单位，逐轮展示，避免将 768 笔当独立重复。PASS 仅表明功能、记录和时序约束通过，不要求某一效应方向。跨启动稳定性需要另做重复。
+diff --git a/location/check_link b/location/check_link
+new file mode 100644
+index 0000000..a282a0f
+--- /dev/null
++++ b/location/check_link
+@@ -0,0 +1,42 @@
++#!/bin/bash
++set -euo pipefail
++cd ~/sdp_nm37_w16/location_master15
++peer=(ssh -i "$HOME/.ssh/id_rsa_132" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes yanjiarun@10.30.19.15)
++r=$("${peer[@]}" 'mktemp -d /tmp/sdp15.XXXXXXXX')
++tmp=$(mktemp -d /tmp/sdp15.XXXXXXXX)
++trap '"${peer[@]}" -S "$tmp/ctl" -O exit || true; rm -f "$tmp/link"; rmdir "$tmp"; "${peer[@]}" "rm -f $r/{link,test.py,device.py,transport.py}; rmdir $r"' EXIT
++tar cf - device.py transport.py | "${peer[@]}" "cd $r && tar xf -"
++"${peer[@]}" "cat >$r/test.py" <<'PY'
++import socket,os
++from transport import accept
++class D:
++    bs=512
++    blocks=1280
++    ctrl=ns=b''
++    def read(self,lba,n):return bytes([lba%256])*n
++s=socket.socket(socket.AF_UNIX)
++s.bind('link')
++s.listen(1)
++s.settimeout(30)
++if not os.fork():
++    os.setsid()
++    with open(os.devnull,'r+b',buffering=0) as null:
++        for fd in (0,1,2):os.dup2(null.fileno(),fd)
++    accept(s,D())
++PY
++"${peer[@]}" -tt "cd $r && python3 -B test.py" </dev/null
++"${peer[@]}" -M -S "$tmp/ctl" -fNT -L "$tmp/link:$r/link"
++python3 -B - "$tmp/link" <<'PY'
++import sys
++from transport import session,LBAS,fetch
++class D:
++    bs=512
++    blocks=1280
++    ctrl=ns=b' '*64
++    def read(self,lba,n):return bytes(n)
++with session(D(),'remote',sys.argv[1]) as (s,pages):
++    for i in range(384):
++        j=LBAS[i%32]
++        assert fetch(s,j)==pages[2][j]==bytes([j%256])*4096
++print('PASS master15 test packets only, no disk')
++PY
+diff --git a/location/collect b/location/collect
+new file mode 100755
+index 0000000..1f54945
+--- /dev/null
++++ b/location/collect
+@@ -0,0 +1,20 @@
++#!/bin/bash
++set -euo pipefail
++cd "$(dirname "$0")"/..
++ssh132=(ssh -o BatchMode=yes -o IdentitiesOnly=yes -i "${SDP_KEY:-$HOME/.ssh/id_rsa_132}" -p 2222 yanjiarun@10.128.157.132)
++name=${1:?pass the run ID printed in the results path}
++[[ $name =~ ^[0-9]{8}T[0-9]{6}Z-[0-9]+$ ]] || exit 2
++kit=build/location/kit
++mkdir -p build/location/results
++d=$(mktemp -d "build/location/results/$name.XXXXXXXX")
++echo "$d"
++"${ssh132[@]}" "cd sdp_nm37_w16/location_master15/results/$name && tar czf - ." | tar xzf - -C "$d"
++[[ $(cat "$d/exit") == 0 ]]
++cmp "$d/software.sha256" "$kit/software.sha256"
++cmp "$d/hardware.sha256" "$kit/hardware.sha256"
++mkdir "$d/recheck"
++cp "$d"/{console.log,memory_stats0.csv} "$d/recheck/"
++topology=$(awk '/^LOCATION /{print $2}' "$d/console.log")
++python3 -I "$kit/report.py" "$d/recheck" "$topology"
++for f in location_io pairs interaction;do cmp "$d/$f.csv" "$d/recheck/$f.csv";done
++echo "PASS replicated $d/pairs.csv"
+diff --git a/location/deploy b/location/deploy
+new file mode 100755
+index 0000000..4416bbe
+--- /dev/null
++++ b/location/deploy
+@@ -0,0 +1,15 @@
++#!/bin/bash
++set -euo pipefail
++cd "$(dirname "$0")"/..
++mode=location
++d=build/location/kit
++exec 8>"$d.lock";flock -n 8
++remote=(ssh -i "$HOME/.ssh/id_rsa_132" -o BatchMode=yes -o IdentitiesOnly=yes -p 2222 -o ConnectTimeout=15 yanjiarun@10.128.157.132)
++tag=${mode}-$(date -u +%Y%m%dT%H%M%SZ)-$$
++cd "$d"
++sha256sum -c software.sha256 hardware.sha256 --quiet
++python3 -c 'import control;control.bit_check(control.HERE/"system.bit")'
++mapfile -t names < <(awk '{print $2}' software.sha256 hardware.sha256)
++"${remote[@]}" "test \$(hostname) = debian-qdma-dev && cd sdp_nm37_w16 && mkdir $tag"
++tar czf - "${names[@]}" software.sha256 hardware.sha256 | "${remote[@]}" "cd sdp_nm37_w16/$tag && tar xzf -"
++"${remote[@]}" "set -e; cd sdp_nm37_w16/$tag; sha256sum -c software.sha256 hardware.sha256 --quiet; python3 -I control.py inspect; python3 selftest.py; cd ..; ln -s $tag $tag.link; mv -Tf $tag.link location_master15; echo STAGED $tag"
+diff --git a/location/export.py b/location/export.py
+new file mode 100644
+index 0000000..9870004
+--- /dev/null
++++ b/location/export.py
+@@ -0,0 +1,47 @@
++"""Dedicated master15 P4510. Never open the ext4 partition or modify the disk."""
++import os,socket,sys,subprocess
++from pathlib import Path
++sys.path.insert(0,str(Path(__file__).resolve().parent))
++from device import Physical,check,locate
++from transport import listen,accept,identity,LBAS
++
++SSD='/dev/nvme0n1'
++def inspect():
++    node,pci=locate(SSD)
++    check(socket.gethostname()=='master15' and pci.name=='0000:3b:00.0'
++          and (node/'device/serial').read_text().strip()=='BTLJ910006931P0FGN'
++          and (node/'device/model').read_text().strip()=='INTEL SSDPE2KX010T8','wrong master15 SSD')
++    parts=list(node.glob('nvme*p*'))
++    check(len(parts)==1 and parts[0].name=='nvme0n1p1' and
++          int((parts[0]/'start').read_text())>=max(LBAS)+8,'unexpected partition layout')
++    for item in [node,*parts]:
++        check(not list((item/'holders').iterdir()),'device has holders')
++        check((item/'dev').read_text().strip() not in
++              {line.split()[2] for line in Path('/proc/self/mountinfo').read_text().splitlines()},'mounted')
++        check('/dev/'+item.name not in Path('/proc/swaps').read_text(),'swap in use')
++    print('master15 P4510',SSD,'read only [512,640) KiB, partition begins at LBA',
++          (parts[0]/'start').read_text().strip(),flush=True)
++
++def launch():
++    inspect()
++    if sys.argv[1:] == ['inspect']:return
++    check(sys.argv[1:]==['serve'] and os.geteuid()==0 and int(os.environ['SUDO_UID'])==1003,'sudo required')
++    r=subprocess.run(['/usr/bin/fuser',SSD,SSD+'p1','/dev/nvme0'],capture_output=True)
++    check(r.returncode==1 and not r.stdout.strip() and not r.stderr.strip(),'master15 SSD busy or fuser failed')
++    disk=Physical(SSD)
++    try:
++        identity(disk)
++        inspect()
++        server,path=listen()
++        # Keep the exclusive descriptor for a single connection after SSH prompt returns.
++        if os.fork():return
++        os.setsid()
++        with open(os.devnull,'r+b',buffering=0) as null:
++            for fd in (0,1,2):os.dup2(null.fileno(),fd)
++        try:accept(server,disk)
++        finally:
++            server.close()
++            os.unlink(path)
++    finally:os.close(disk.fd)
++
++if __name__=='__main__':launch()
+diff --git a/location/master15 b/location/master15
+new file mode 100755
+index 0000000..a24bdb9
+--- /dev/null
++++ b/location/master15
+@@ -0,0 +1,23 @@
++#!/bin/bash
++set -euo pipefail
++cd "$(dirname "$(realpath "$0")")"
++sha256sum -c software.sha256 --quiet
++peer=(ssh -i "$HOME/.ssh/id_rsa_132" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 yanjiarun@10.30.19.15)
++r=$("${peer[@]}" 'test "$(hostname)" = master15 && mktemp -d "$HOME/sdp-location.XXXXXXXX"')
++[[ $r =~ ^/home/yanjiarun/sdp-location\.[[:alnum:]]{8}$ ]]
++tmp=$(mktemp -d /tmp/sdp15.XXXXXXXX)
++cleanup(){
++  if [[ -S $tmp/ctl ]];then "${peer[@]}" -S "$tmp/ctl" -O exit || true;fi
++  rm -f "$tmp/link" "$tmp/ctl"; rmdir "$tmp"
++  "${peer[@]}" "cd $r && rm -f export.py device.py transport.py software.sha256 && rmdir $r" || true
++}
++trap cleanup EXIT
++tar cf - export.py device.py transport.py software.sha256 | "${peer[@]}" "cd $r && tar xf -"
++base="cd $r && sha256sum -c --ignore-missing software.sha256 --quiet"
++"${peer[@]}" "$base && /usr/bin/python3 -IB export.py inspect"
++if [[ ${1:-} == inspect ]];then exit;fi
++echo '10.30.19.15 master15 — sudo for exclusive read-only P4510 service'
++"${peer[@]}" -tt "$base && sudo /usr/bin/python3 -IB export.py serve"
++"${peer[@]}" -M -S "$tmp/ctl" -fNT -L "$tmp/link:/run/sdp-location-1003.sock"
++echo '10.128.157.132 — sudo for NM37 Linux and local P4510'
++bash run.sh remote "$tmp/link"
+diff --git a/location/overlay.py b/location/overlay.py
+new file mode 100644
+index 0000000..fcb8508
+--- /dev/null
++++ b/location/overlay.py
+@@ -0,0 +1,52 @@
++from pathlib import Path
++import sys
++d=Path(sys.argv[1])
++def edit(file,old,new):
++    p=d/file
++    text=p.read_text()
++    assert text.count(old)==1,(file,old)
++    p.write_text(text.replace(old,new))
++edit('driver.cc','static bool pass_read=false;', 'static bool pass_read=false;\nstatic u32 route=0;')
++edit('suite.h','    pass_read=name.', '    route=name.find("_peer_")!=std::string::npos ? 2 : 1;\n    pass_read=name.')
++edit('suite.h','pass_read=false;measuring=false;', 'route=0;pass_read=false;measuring=false;')
++edit('driver.cc','u8 cmd[12];put(cmd,0,lba);put(cmd,8,n);',
++     'u8 cmd[16];put(cmd,0,lba);put(cmd,8,n);put(cmd,12,route);')
++edit('driver.cc','receive(fd,&ns,8);receive(fd,dst,n);','''receive(fd,&ns,8);
++    u32 path,seq;receive(fd,&path,4);receive(fd,&seq,4);
++    ensure(path==route,"wrong broker route");receive(fd,dst,n);''')
++edit('driver.cc','      auto post=sample();',r'''      auto post=sample();
++      fprintf(stderr,"BIND seq=%u route=%u fetch=%lu cid=%u lba=%lu\n",seq,path,dev->job.start,dev->job.cid,lba);''')
++edit('device.py','def run(name,pci=None):','def run(name,pci=None,binding=None):')
++edit('device.py','                disk.serve(host)','''                from transport import serve
++                serve(host,disk,*binding)''')
++edit('control.py','def boot(latency):','def boot(latency,binding):')
++edit('control.py','device.run(SSD,pci)','device.run(SSD,pci,binding)')
++edit('control.py','        else:boot(int(mode))','''        else:
++            import transport
++            # Open a fresh physical handle after idle checks and before programming.
++            # The broker reuses it, so EXCL stays held until all reads finish.
++            disk=device.Physical(SSD)
++            try:
++                with transport.session(disk,*sys.argv[2:4]) as (link,pages):
++                    boot(int(mode),(disk,link,pages))
++            finally:os.close(disk.fd)''')
++edit('device.py','    disk=Physical(name)','    disk,link,pages=binding')
++edit('device.py','serve(host,disk,*binding)','serve(host,disk,link,pages)')
++edit('device.py','        os.close(disk.fd)\n\nif __name__','\nif __name__')
++edit('control.py','    files=[SSD,','''    # During boot only our own exclusive read handle may be present.
++    users=subprocess.run(['/usr/bin/fuser',SSD],capture_output=True,text=True)
++    check((users.returncode==1 and not users.stdout.strip() and not users.stderr.strip()) or
++          (users.returncode==0 and users.stdout.split()==[str(os.getpid())] and users.stderr.strip()==SSD+':'),
++          'SSD busy or fuser failed '+users.stdout+users.stderr)
++    files=[''')
++edit('run.sh','[[ ${1:-run} == run ]] || exit 2','''[[ $# == 2 && ( $1 == relay || $1 == remote ) && -S $2 ]] || exit 2''')
++edit('run.sh','"$root/control.py" 30','"$root/control.py" 30 "$1" "$2"')
++edit('run.sh','python3 -I "$root/check.py" "$out"','python3 -I "$root/report.py" "$out" "$1"')
++edit('plan.py','def profiles(mode):',"""def profiles(mode):
++    if mode=='location':
++        return {f'{path}_{flow}_{gate}':(svc,0,0,0,0)
++                for path in ('local','peer') for flow in ('free','stop')
++                for gate,svc in (('off',0),('on',30000))}""")
++
++edit('plan.py',"'fio --disk_util=0 --eta=never'","'fio --offset=524288 --disk_util=0 --eta=never'")
++edit('verify132.py','[(i*(bs//512),bs)','[((0 if fixture else 1024)+i*(bs//512),bs)')
+diff --git a/location/pack b/location/pack
+new file mode 100755
+index 0000000..fb6d583
+--- /dev/null
++++ b/location/pack
+@@ -0,0 +1,29 @@
++#!/bin/bash
++set -euo pipefail
++cd "$(dirname "$0")"/..
++mode=location
++d=build/location/kit
++mkdir -p "$d"
++exec 8>"$d.lock"; flock -n 8
++g=build/fsnvme16
++sha256sum -c linux/images.sha256 "$g/nm37_nociv_timing/inputs.sha256" --quiet
++cp nvme/remote132/{control.py,program.tcl,selftest.py} nm37/pci.py nvme/device.py paper/{plan.py,check.py,run.sh} "$d"
++cp location/master15 location/{report,transport,export}.py "$d/"
++cp build/paper/ablate/{system.bit,timing.txt,hardware.sha256} "$d/"
++(cd "$d"; sha256sum -c hardware.sha256 --quiet)
++python3 paper/overlay.py "$d" ablate
++python3 location/overlay.py "$d"
++python3 "$d/plan.py" "$d" "$mode"
++TARGET_HZ=50000000 python3 linux/tools/image.py fsnvme "$d" --pause132
++python3 - "$d" <<'PY'
++from pathlib import Path
++import subprocess,sys
++d=Path(sys.argv[1])
++data=(d/'linux.bin').read_bytes()
++guest=(d/'pause_guest.sh').read_bytes()
++assert guest in data and b'--readonly' in guest
++subprocess.run(['busybox','sh','-n'],input=b'case x in\n'+guest+b'\nesac\n',check=True)
++PY
++g++ -std=c++20 -O1 -Wall -Werror -static -DSDP_SUITE132 -DSDP_PAUSE -I"$d" -Ihost -Invme -I"$g" -Ivendor/firesim/sim/midas/src/main/cc "$d/driver.cc" "$g/mmio.cc" build/NanhuSDP/{main,entry}.o build/NanhuSDP/{core,bridges}/*.o -lpthread -lgmp -lrt -o "$d/bar"
++(cd "$d"; bash -n run.sh; python3 selftest.py; sha256sum bar linux.hex mode target_hz control.py program.tcl verify132.py selftest.py pci.py device.py plan.py check.py run.sh report.py transport.py export.py master15 >software.sha256)
++python3 location/test.py
+diff --git a/location/report.py b/location/report.py
+new file mode 100644
+index 0000000..0c0471c
+--- /dev/null
++++ b/location/report.py
+@@ -0,0 +1,74 @@
++"""Check route provenance and pair by randomized block, not by individual IO."""
++import csv, re, sys
++from pathlib import Path
++from statistics import median
++sys.path.insert(0,str(Path(__file__).resolve().parent))
++from check import analyze, matrix, need, records, save
++
++def report(root,mode):
++    text=(root/'console.log').read_text(errors='replace').replace('\r','')
++    tags=re.findall(r'^LOCATION (\w+)'+r' ([0-9a-f]{64})'*5+'$',text,re.M)
++    need(len(tags)==1 and tags[0][0]==mode and mode in ('relay','remote'),'missing or wrong topology')
++    _,a,b,c,d,snapshot=tags[0]
++    need((a==b)==(c==d)==(mode=='relay'),'inconsistent host/SSD identity')
++    need(len(records(text,'BIND '))==768,'binding count')
++    windows=re.findall(r'^WINDOW start=1024 blocks=256 same=([01]) ([0-9a-f]{64})$',text,re.M)
++    need(len(windows)==1 and (windows[0][1]==snapshot)==bool(int(windows[0][0])),'invalid window digest')
++    same=int(windows[0][0])
++    if mode=='relay':need(same,'relay content changed')
++    else:need(b=='4a5451442455a6b3732e9517b5ed8561d4a833960ccbd608ebdd1b0d0514305e','wrong peer')
++    seq=0
++    meta={}
++    for name,_ in matrix('location'):
++        part=text.split('SDP_CASE_BEGIN '+name+'\n',1)[-1].split('SDP_CASE_END '+name+'\n',1)[0]
++        binds=records(part,'BIND ')
++        ios=records(part,'IO ')
++        freeze=records(part,'FREEZE ')
++        need(len(binds)==len(ios)==len(freeze)==32,name+' binding trace')
++        for i,(x,y,z) in enumerate(zip(binds,ios,freeze)):
++            seq+=1
++            route=2 if '_peer_' in name else 1
++            need(x==dict(seq=seq,route=route,fetch=y['fetch'],cid=y['cid'],lba=1024+i*8)
++                 and z['lba']==1024+i*8 and z['fetch']==y['fetch'] and z['cid']==y['cid'],
++                 name+' route/order mismatch')
++            meta[name,y['fetch']]=dict(topology=mode,same_content=same,sequence=seq,route=route,wall_ns=z['physical_ns'],
++                                      fetch_cq=y['cq_ack']-y['fetch'])
++    analyze(root,'location')
++    def load(file):
++        with (root/file).open() as f:return list(csv.DictReader(f))
++    data=load('paper_io.csv')
++    for row in data:row.update(meta.pop((row['profile'],int(row['fetch']))))
++    need(not meta,'missing transactions')
++    save(root/'location_io.csv',data)
++    trials={}
++    for run in load('runs.csv'):
++        name=run['profile']
++        group=[r for r in data if r['profile']==name]
++        trials[name]=dict(iops=int(run['iops']),**{
++            k:median(int(r[k]) for r in group) for k in
++            ('wall_ns','target_progress','first_issue','issue_slip','fetch_cq','fetch_notify')})
++    pairs=[]
++    effects=[]
++    for block in range(1,4):
++        for gate in ('off','on'):
++            delta={}
++            for flow in ('free','stop'):
++                left,right=[trials[f'b{block}_{p}_{flow}_{gate}'] for p in ('local','peer')]
++                delta[flow]={k:right[k]-left[k] for k in left}
++                row=dict(topology=mode,same_content=same,block=block,gate=gate,flow=flow)
++                for label,values in [('local',left),('peer',right),('delta',delta[flow])]:
++                    row.update({label+'_'+k:v for k,v in values.items()})
++                pairs.append(row)
++            effects.append(dict(topology=mode,same_content=same,block=block,gate=gate,
++                **{k:delta['free'][k]-delta['stop'][k] for k in delta['free']}))
++    save(root/'pairs.csv',pairs)
++    save(root/'interaction.csv',effects)
++    for gate in ('off','on'):
++        for flow in ('free','stop'):
++            group=[r for r in pairs if r['gate']==gate and r['flow']==flow]
++            print(mode,gate,flow,'peer minus local, median of three blocks',
++                  {k:median(r[k] for r in group) for k in group[0] if k.startswith('delta_')})
++    if not same:print('WARNING different payloads, timing comparison only, not identical snapshots')
++    print('PASS binding and timing checks',mode,'snapshot SHA256',snapshot)
++
++if __name__=='__main__':report(Path(sys.argv[1]),sys.argv[2])
+diff --git a/location/start b/location/start
+new file mode 100755
+index 0000000..7067be0
+--- /dev/null
++++ b/location/start
+@@ -0,0 +1,59 @@
++#!/bin/bash
++# Run on server48. The remote path connects directly from 132 to master15.
++set -euo pipefail
++cd "$(dirname "$0")"/..
++mode=${1:-remote}
++ssh132=(ssh -o BatchMode=yes -o IdentitiesOnly=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -i "${SDP_KEY:-$HOME/.ssh/id_rsa_132}" -p 2222 yanjiarun@10.128.157.132)
++if [[ $mode == remote || $mode == inspect ]];then
++  log=$(mktemp)
++  trap 'rm -f "$log"' EXIT
++  "${ssh132[@]}" -tt "cd sdp_nm37_w16/location_master15 && bash master15 $mode" | tee "$log"
++  [[ $mode != inspect ]] || exit 0
++  name=$(tr -d '\r' < "$log" | sed -nE 's|^exit=0 .*/results/([0-9]+T[0-9]+Z-[0-9]+)/run.log$|\1|p')
++  bash location/collect "$name"
++  exit 0
++fi
++r=$("${ssh132[@]}" 'mktemp -d /tmp/sdp-loc.XXXXXXXX')
++[[ $r =~ ^/tmp/sdp-loc\.[[:alnum:]]{8}$ ]]
++l=$(mktemp -d /tmp/sdp-loc.XXXXXXXX)
++trap 'rm -f "$l/link"; rmdir "$l"; "${ssh132[@]}" "rm -f $r/link $r/src; rmdir $r" || true' EXIT
++args=(-R "$r/link:$l/link")
++case $mode in
++ probe|relay)
++    source=/run/sdp-location-1010.sock
++    [[ $mode != probe ]] || source=$r/src
++    args+=(-L "$l/link:$source")
++    ;;
++ *) exit 2;;
++esac
++if [[ $mode == probe ]];then
++  "${ssh132[@]}" "${args[@]}" "python3 - $r" <<'PY'
++import socket,sys
++s=socket.socket(socket.AF_UNIX)
++s.settimeout(5)
++s.bind(sys.argv[1]+'/src')
++s.listen(1)
++c=socket.socket(socket.AF_UNIX)
++c.settimeout(5)
++c.connect(sys.argv[1]+'/link')
++c.sendall(b'probe')
++p=s.accept()[0]
++p.settimeout(5)
++assert p.recv(5,socket.MSG_WAITALL)==b'probe'
++p.sendall(b'return')
++assert c.recv(6,socket.MSG_WAITALL)==b'return'
++for i in range(32):
++    data=bytes([i])*4096
++    c.sendall(i.to_bytes(12,'little'))
++    assert p.recv(12,socket.MSG_WAITALL)==i.to_bytes(12,'little')
++    p.sendall(data)
++    assert c.recv(4096,socket.MSG_WAITALL)==data
++print('PASS two SSH forwards, 32 x 4 KiB transport only, no disk or FPGA access')
++PY
++else
++  log=$(mktemp "$l/launch.XXXXXXXX")
++  trap 'rm -f "$log"; rm -f "$l/link"; rmdir "$l"; "${ssh132[@]}" "rm -f $r/link $r/src; rmdir $r" || true' EXIT
++  "${ssh132[@]}" -tt "${args[@]}" "cd sdp_nm37_w16/location_master15 && bash run.sh $mode $r/link" | tee "$log"
++  name=$(tr -d '\r' < "$log" | sed -nE 's|^exit=0 .*/results/([0-9]+T[0-9]+Z-[0-9]+)/run.log$|\1|p')
++  bash location/collect "$name"
++fi
+diff --git a/location/test.py b/location/test.py
+new file mode 100644
+index 0000000..bb6ff8e
+--- /dev/null
++++ b/location/test.py
+@@ -0,0 +1,83 @@
++import sys,socket,struct,threading
++from pathlib import Path
++sys.path.insert(0,str(Path('build/location/kit').resolve()))
++from transport import serve,export,fetch,exact,HEADER,LBAS,REQ
++class Disk:
++    bs=512
++    blocks=1280
++    ids=ctrl=ns=b''
++    def __init__(self):self.calls=[]
++    def read(self,lba,n):
++        self.calls.append(lba)
++        return bytes([lba%256])*n
++def reject(fn):
++    try:fn()
++    except ValueError:return
++    raise AssertionError('unexpected acceptance')
++a,b=Disk(),Disk()
++u,v=socket.socketpair()
++x,y=socket.socketpair()
++for s in (u,v,x,y):s.settimeout(3)
++pages={i:bytes([i%256])*4096 for i in LBAS}
++peer=threading.Thread(target=export,args=(v,b))
++broker=threading.Thread(target=serve,args=(x,a,u,{1:pages,2:pages}))
++peer.start()
++exact(u,HEADER.size)
++broker.start()
++for seq,route in enumerate([0,1,2,1,2]):
++    request=struct.pack('<QII',1024+8*seq,4096,route)
++    y.sendall(request[:3])
++    y.sendall(request[3:])
++    ns,path,count=struct.unpack('<QII',exact(y,16))
++    assert ns>0 and (path,count)==(route,seq) and exact(y,4096)==pages[1024+8*seq]
++y.close()
++broker.join()
++u.close()
++peer.join()
++assert a.calls==[1024,1032,1048] and b.calls==[1040,1056]
++for lba,n in [(256,4096),(1,4096),(8,8192)]:
++    l,r=socket.socketpair()
++    with l,r:
++        l.sendall(REQ.pack(lba,n))
++        reject(lambda:export(r,b))
++for lba,route in [(0,3),(256,1),(1024,1)]:
++    l,r=socket.socketpair()
++    with l,r:
++        l.sendall(struct.pack('<QII',lba,4096,route))
++        reject(lambda:serve(r,a,None,{1:{1024:b'wrong data'}}))
++print('PASS route selection, response data, invalid range, binding and corruption rejection')
++# Reuse the existing complete guest/controller fixture and inject route receipts.
++import contextlib,io,tempfile
++import selftest
++from report import report,matrix
++mode='location'
++src=Path('paper/test_parser.py').read_text()
++exec(src[src.index('def fixture()'):src.index('with TemporaryDirectory')])
++lines=['LOCATION relay '+' '.join(c*64 for c in 'aabbc')]
++seq=0
++lines.append('WINDOW start=1024 blocks=256 same=1 '+'c'*64)
++for line in fixture().splitlines():
++    if ' lba=' in line:
++        import re
++        line=re.sub(r'lba=(\d+)',lambda x:'lba='+str(1024+int(x[1])),line)
++    if line.startswith('SDP_CASE_BEGIN '):route=2 if '_peer_' in line else 1
++    if line.startswith('FREEZE '):
++        seq+=1
++        lines.append(f'BIND seq={seq} route={route} '+line.split(' ',1)[1].split(' submit')[0])
++    lines.append(line)
++text='\n'.join(lines)
++with tempfile.TemporaryDirectory() as tmp,contextlib.redirect_stdout(io.StringIO()):
++    root=Path(tmp)
++    (root/'memory_stats0.csv').write_text('totalReads,totalWrites,brespError,rrespError\n100,200,0,0\n')
++    def run(log,kind='relay'):
++        (root/'console.log').write_text(log)
++        report(root,kind)
++    run(text)
++    for file,n in [('pairs',12),('interaction',6),('location_io',768)]:
++        assert len((root/(file+'.csv')).read_text().splitlines())==n+1
++    reject(lambda:run(text,'remote'))
++    run(text.replace(lines[0],'LOCATION remote '+' '.join(['a'*64,'4a5451442455a6b3732e9517b5ed8561d4a833960ccbd608ebdd1b0d0514305e','c'*64,'d'*64,'c'*64])),'remote')
++    for old,new in [('BIND ','BAD '),('route=1','route=2'),('seq=1 ','seq=2 '),('ARM ','BAD '),('status=0','status=1'),('t2=','t2=900000000')]:
++        assert old in text
++        reject(lambda:run(text.replace(old,new,1)))
++print('PASS 768-read fixtures, both topologies and seven injected faults')
+diff --git a/location/transport.py b/location/transport.py
+new file mode 100644
+index 0000000..b4ce5b1
+--- /dev/null
++++ b/location/transport.py
+@@ -0,0 +1,113 @@
++"""One read-only session. A forwarding peer can only read [512,640) KiB."""
++import hashlib, os, socket, struct, sys, threading, time
++from pathlib import Path
++from contextlib import contextmanager
++from device import check, Physical
++
++REQ=struct.Struct('<QI')
++HEADER=struct.Struct('<8s32s32s')
++MAGIC=b'SDPLOC02'
++LBAS=range(1024,1280,8)
++
++def exact(s,n,allow_eof=False):
++    buf=bytearray()
++    while len(buf)<n:
++        chunk=s.recv(n-len(buf))
++        if not chunk and not buf and allow_eof:return None
++        check(chunk,'truncated location packet')
++        buf.extend(chunk)
++    return bytes(buf)
++
++def digest(data):
++    return hashlib.sha256(data).digest()
++
++def identity(disk):
++    check(disk.bs==512 and disk.blocks>=1280,'need 512-byte LBAs')
++    return HEADER.pack(MAGIC,digest(Path('/etc/machine-id').read_bytes()),
++                       digest(disk.ctrl[4:64]+disk.ns[:8]))
++
++def export(s,disk):
++    s.settimeout(3600)
++    s.sendall(identity(disk))
++    while True:
++        request=exact(s,REQ.size,True)
++        if request is None:return
++        lba,n=REQ.unpack(request)
++        check(lba in LBAS and n==4096,'outside read-only export')
++        data=disk.read(lba,n)
++        check(len(data)==n,'short physical read')
++        s.sendall(request+data)
++
++def fetch(s,lba):
++    packet=REQ.pack(lba,4096)
++    s.sendall(packet)
++    check(exact(s,len(packet))==packet,'wrong remote LBA')
++    return exact(s,4096)
++
++def listen():
++    uid=int(os.environ['SUDO_UID'])
++    path=f'/run/sdp-location-{uid}.sock'
++    server=socket.socket(socket.AF_UNIX)
++    server.bind(path)
++    os.chown(path,uid,-1)
++    os.chmod(path,0o600)
++    server.listen(1)
++    server.settimeout(300)
++    print('EXPORT_READY',path,flush=True)
++    return server,path
++
++def accept(server,disk):
++    with server.accept()[0] as link:export(link,disk)
++
++@contextmanager
++def session(disk,mode,path):
++    check(mode in ('relay','remote'),'binding must be relay or remote')
++    server=None
++    thread=None
++    try:
++        if mode=='relay':
++            server,source=listen()
++            thread=threading.Thread(target=accept,args=(server,disk),daemon=True)
++            thread.start()
++        with socket.socket(socket.AF_UNIX) as stream:
++            stream.settimeout(15)
++            stream.connect(path)
++            magic,host,serial=HEADER.unpack(exact(stream,HEADER.size))
++            _,local,drive=HEADER.unpack(identity(disk))
++            check(magic==MAGIC,'unknown peer protocol')
++            if mode=='relay':
++                check((host,serial)==(local,drive),'relay must return to the same disk')
++            else:
++                check(host!=local and serial!=drive,'remote requires a different host and SSD')
++            pages={i:disk.read(i,4096) for i in LBAS}
++            peer={i:fetch(stream,i) for i in LBAS}
++            if mode=='relay':check(peer==pages,'relay data mismatch')
++            else:check(host.hex()=='4a5451442455a6b3732e9517b5ed8561d4a833960ccbd608ebdd1b0d0514305e','expected master15')
++            print('WINDOW start=1024 blocks=256 same='+str(int(peer==pages)),
++                  digest(b''.join(peer.values())).hex(),flush=True)
++            print('LOCATION',mode,local.hex(),host.hex(),drive.hex(),serial.hex(),
++                  digest(b''.join(pages.values())).hex(),flush=True)
++            yield stream,{1:pages,2:peer}
++    finally:
++        if server:
++            server.close()
++            os.unlink(source)
++            thread.join(2)
++
++def serve(sock,disk,link,pages):
++    sock.sendall(disk.ids+disk.ctrl+disk.ns)
++    sequence=0
++    while True:
++        raw=exact(sock,16,True)
++        if raw is None:return
++        lba,n,route=struct.unpack('<QII',raw)
++        check(route in (0,1,2),'invalid binding')
++        if route:check(lba in LBAS and n==4096,'outside measurement window')
++        start=time.monotonic_ns()
++        data=fetch(link,lba) if route==2 else disk.read(lba,n)
++        ns=time.monotonic_ns()-start
++        if route:
++            check(data==pages[route][lba],f'physical data changed at LBA {lba}')
++            sequence+=1
++        sock.sendall(struct.pack('<QII',ns,route,sequence)+data)
++
+diff --git a/paper/README.md b/paper/README.md
+new file mode 100644
+index 0000000..cbe47f9
+--- /dev/null
++++ b/paper/README.md
+@@ -0,0 +1,48 @@
++# NM37 上真实 NVMe 读路径的时间控制
++
++研究问题是能否隔离后端墙钟等待，并用目标周期设置数据和通知的可见时间。香山 Linux 使用原生 NVMe 驱动，通过 SDP 控制器和主机只读代理访问 P4510。这里的“停外设”指暂缓请求提交或结果交付，SSD 内部仍按物理时间运行。“停 DUT”指 FireSim 停止目标时间推进。FASED 固定为读写 30 周期、各 16 个在途请求。目标周期和墙钟时间分开报告。
++
++## 执行
++
++在 132 的普通用户终端依次运行，每次都会重新烧录 NM37、启动一次 Linux，组内连续测试，切勿并行。脚本内部调用 sudo，日志保存在对应包的 results 下。加 inspect 参数只预检设备。
++
++```bash
++cd ~/sdp_nm37_w16/paper_curve && ./run.sh
++# 等本机 ablate-stage.log 出现 STAGED 后再执行
++cd ~/sdp_nm37_w16/paper_ablate && ./run.sh
++```
++
++本机从 sdp_level2 运行。collect 可追加指定时间戳目录名，默认取最新一次。复制原始日志，在 recheck 下重算并逐文件比较，失败时保留现场。
++
++```bash
++cat build/paper/{stage,exit,sim/exit}
++tail -f build/paper/compile.log
++tail build/paper/ablate-stage.log
++bash paper/collect curve
++bash paper/collect ablate
++python3 paper/resources.py >build/paper/resources.csv
++```
++
++## 实验与判读
++
++- 既有 pause132 的 36 组真盘读是起点。用 python3 paper/effects.py build/fsnvme16/pause132/results/20261220T124524Z-489365/pause_io.csv 重算分轮对照。10 ms 延迟组在读和等待窗口内目标时间均不推进，但取命令到通知的每轮中位数相对基线仍变化 −1765、+2024、+2341.5 周期，不能把局部冻结外推为完整路径没有抖动。
++- curve 沿用已验证的非 CIV 比特流。基线 service/gap/irq 为 30000/2/20，分别扫描服务时间、DMA 间隔、通知延迟以及主机附加等待，另测 4 KiB 随机和 8 KiB 顺序。33 个配置各 3 轮，每组 32 次直接读。画设定值对实测值，标出最小间隔下限、首拍和中断迟到量、DMA 跨度及 p95。随机读只覆盖 128 KiB，用于检查访问顺序，不能推断整盘随机性能。8 KiB 若被拆分则校验失败，须核查命令后单独报告。
++- ablate 使用新比特流，同一启动内交叉切换 stop/free、service 0/30000、主机额外等待 0/100/1000/10000 微秒，gap 和 irq 附加值均为 0。16 个配置各 3 轮。仅在读命令最后一个 SQE 片段的后端等待窗口放行空 token，其余事件仍同步。桥一次保留一个未完成事件，处理回复背压。不能将 free 当成原始 SDP。若 free 期间目标时间前进超过 service，检查 issue_slip 随等待增长的幅度。stop 下检查 host_progress 为正而 target_progress 为零。等待计数器在两种模式都可增长。
++- 两套均为 QD1，固定种子 132 分轮随机化。paper_io.csv 提供逐请求时间，paper_summary.csv 为每配置 96 次汇总，runs.csv 为每组 fio 数据，effects.csv 为同轮中位数之差。first_issue 从取完命令算起，dma_span 从首拍 ACK 到末拍 ACK，cq_notify 从 CQ ACK 到桥通知，fetch_notify 不含完整 Linux 路径。最小间隔只验证下限。通过条件允许迟到，须另报 issue_slip 和 notify − irq_due。首个 4 KiB 页做端到端哈希，其他命令核对地址、长度、状态和事件顺序。
++- 论文定稿前建议跨至少三次独立冷启动复测关键点，增加长时间压力和 QD4/16 的排队实验，分开说明代理并发限制。资源表含整套 shell，差分仅说明版本增量。记录 WNS/WHS，负裕量下板测通过不能证明时序收敛。若主张改善原 SDP 性能，另需同板同负载原版基线。当前实验不用于硅后性能预测。
++
++## 复现
++
++在已有 fsnvme16 工程和 Linux 镜像的本机运行。编译期间不要覆盖生成物。新桥在生成的 FireSim SV 上应用有匹配检查的修改，未更改香山核。协议版本 2 与旧包分开。paper/sim 使用裸机确定性协议输入，不访问 SSD。
++
++```bash
++bash paper/pack curve && python3 paper/test_parser.py curve
++bash paper/pack ablate && python3 paper/test_parser.py ablate
++bash paper/deploy curve
++# 独立终端启动编译
++bash paper/build_bit >build/paper/compile.log 2>&1
++# 待 stage 为 synth 后在另一终端执行
++bash paper/sim >build/paper/sim.log 2>&1 && bash paper/deploy ablate
++```
++
++部署失败可在检查日志和 SSH 连接后重试 bash paper/deploy ablate。部署检查输入和比特流摘要、仿真退出码、RTL 一致性及远端设备，仅更新实验包软链接。
+diff --git a/paper/SUPPLEMENT.md b/paper/SUPPLEMENT.md
+new file mode 100644
+index 0000000..f5ddb42
+--- /dev/null
++++ b/paper/SUPPLEMENT.md
+@@ -0,0 +1,71 @@
++# 论文补充实验
++
++主张限定在真实 NVMe 读取期间的目标时间冻结、按目标周期释放及其适用边界。主文以 48 组消融和 99 组扫描为主，周期控制精度明确标 QD1。
++
++## 建议放入正文
++
++1. 资源表给出完整实现和同为非 CIV 的上一版，原始 SDP 只作平台参考。Vivado 2020.2 布线后数据来自 paper/resources.py。原工程位于 ~/nexst_nm37_nanhu_scope_20261215。原始工程使用 CIV 器件配置，新版使用非 CIV，存储映射和设计结构均有变化。两版 WNS 均为负，不能宣称完成时序收敛或把差值解释为纯桥开销。
++2. 增加并发边界图。横轴为 fio QD，标注实际峰值。纵轴为首拍迟到周期、准时率及应用 IOPS。用 fetch 到 CQ 写回确认的区间统计控制器内同时在途数，主机只读代理同步取数，不能据此推断物理 SSD 的实际并发。若在途峰值为 1，报告该负载未形成请求重叠。若高于 1，调度时刻是允许发出的最早时刻，共享 DMA 可能使首拍迟到。
++3. 在方法中写明随机化轮次、每组请求数、重新烧录启动次数。以每次启动的三轮中位数报告跨启动范围，不能把同次启动所有请求视作独立实验。
++
++| 整机 | LUT | FF | BRAM Tile | URAM | DSP | WNS ns |
++|---|---:|---:|---:|---:|---:|---:|
++| 原南湖 SDP 工程 CIV | 958719 | 521677 | 1462 | 0 | 3 | -1.806 |
++| 上一版非 CIV | 967095 | 519007 | 919.5 | 128 | 3 | -1.186 |
++| 消融版非 CIV | 966329 | 519316 | 919.5 | 128 | 3 | -0.931 |
++
++## 附录与内部验证
++
++- build/paper/repeat.csv 比较 pause 和 curve 成功记录，硬件摘要相同，脚本不同。每项每次启动 96 次，8 个匹配配置的首拍共 1536 次准时。与主实验部分重叠，不能累加为额外读取。该结果不能替代同包重启。
++- build/paper/pressure.csv 为生成版 C++ 控制器压力测试。每档 16384 次，两个服务时间和三个队列深度，逐字节核对拆分 PRP、队列回绕、CQ 和 IRQ。事件时间为合成输入，数据来自测试回调。在刻意构造的批量到达下，QD4、QD16 每批分别有 3、15 个请求晚于允许发出的时间。仅用于说明共享 DMA 的排队边界。未验证 FPGA 长时稳定性。无长期可靠性主张时，小时级耐久测试可放附录或省略。
++
++## 复现
++
++本机从 sdp_level2 运行以下命令。已部署的包无需重建。
++
++```bash
++python3 paper/resources.py >build/paper/resources.csv
++python3 paper/repeat.py >build/paper/repeat.csv
++bash paper/pack qd
++python3 paper/test_parser.py qd
++python3 paper/test_guest.py
++g++ -Ibuild/paper/qd -std=c++20 -O2 -Wall -Werror paper/pressure.cc -o build/paper/pressure
++build/paper/pressure >build/paper/pressure.csv 2>build/paper/pressure.log
++bash paper/deploy qd
++```
++
++在 132 普通用户终端运行。使用已有消融比特流，三次烧录并启动 Linux，每次 12 个配置 × 3 轮 × 32 次 4 KiB 直接只读。各深度均比较冻结下的 30000 周期基线、附加 1 ms 的冻结与放行，以及冻结下的 1000000 周期。每次启动单独保存校验结果。若 sudo 缓存过期按提示输入密码。
++
++```bash
++cd ~/sdp_nm37_w16/paper_qd
++./run.sh
++```
++
++三次均通过后在本机执行 bash paper/collect_qd。默认读取最新三个目录，也可按顺序传入三个目录名。脚本逐个核对包摘要、从原始日志重算、比较 CSV、检查三个启动 ID 后输出 three_boot.csv。若某次失败保留现场，不把未完成组纳入统计。
++
++## 首拍优先的对照实验
++
++原调度器在一个请求的所有数据拍和 CQ 处理完毕后才调度下一个请求。实验版只在前一个写响应已经返回、间隔条件满足且下一请求已到期时，给等待中的读请求一次首拍机会。写响应后恢复原请求，保持完成顺序。测量状态按请求保存。保留相同目标侧串行 DMA 和同一个 FPGA 镜像，未增加内存带宽。
++
++执行 bash paper/pressure_test 重新生成并编译实验驱动，同时对两个版本运行控制器压力测试。以 build/paper/qd/pressure.csv 和 build/paper/firstbeat/pressure.csv 为准，覆盖额外的两档合成写响应时长，每版 196608 次。固定 45 周期写响应、每批提交 16 项、服务 30000 周期时，原版最大首拍迟到 90945 周期，实验版 540 周期，两者每批都仍有 15 项迟到，批次总周期一致。1 周期写响应时该构造下实验版未迟到。该测试使用拆分 PRP，首拍仅 4 字节，不能用首拍指标代替请求完成时延。真实板上应同时报告取命令到通知的中位数、尾部和实际并发。
++
++132 已将对照驱动放在独立目录。未启动任何一版时可一次执行两套，若已完成前者只运行后者。每套 3 次重新烧录，串行执行。
++
++```bash
++cd ~/sdp_nm37_w16 && ./paper_qd/run.sh && ./paper_firstbeat/run.sh
++```
++
++本机回收对照版用 VARIANT=firstbeat bash paper/collect_qd。请保留两版原始日志。若两版均无在途重叠，不据此报告并发优化效果。
++
++## 布线后层次资源
++
++Vivado 2020.2 打开消融版 route.dcp 生成 build/paper/paper_hierarchy.rpt。按独立实例的含子层次行统计，括号内的自身计数不重复相加。
++
++| 实例 | LUT | FF |
++|---|---:|---:|
++| SdpBridgeModule_0 | 542 | 610 |
++| ClockBridgeModule_0 | 209 | 279 |
++| FASEDMemoryTimingModel_0 | 1453 | 1247 |
++| 合计 | 2204 | 2136 |
++
++三者各自使用的 RAMB36、RAMB18、URAM 和 DSP 均为 0。FASED 的 1453 个 LUT 中包含 440 个 LUTRAM。三者占整机已使用 LUT 和 FF 的 0.228% 与 0.411%。此比例不含其余 FireSim 逻辑、互连、目标侧 DMA 以及工具对整机优化的影响。
+diff --git a/paper/ablate_report.py b/paper/ablate_report.py
+new file mode 100644
+index 0000000..600b700
+--- /dev/null
++++ b/paper/ablate_report.py
+@@ -0,0 +1,46 @@
++"""Report from a successfully rechecked ablation run."""
++import csv,sys,statistics as st
++from pathlib import Path
++p=Path(sys.argv[1])
++def rows(name):
++    with (p/'recheck'/name).open() as f:return list(csv.DictReader(f))
++io=rows('paper_io.csv')
++runs=rows('runs.csv')
++assert (p/'exit').read_text().strip()=='0' and len(io)==1536 and len(runs)==48
++modes={'free_off':'放行 · 0','stop_off':'冻结 · 0','free_on':'放行 · 30,000','stop_on':'冻结 · 30,000'}
++colors=['#8794a6','#55a8a5','#c65323','#175b96']
++waits=[0,100,1000,10000]
++data={}
++for us in waits:
++    for mode in modes:
++        name=mode+'_h'+str(us)
++        g=[x for x in io if x['profile'][3:]==name]
++        v=sorted((x['profile'],int(x['iops'])) for x in runs if x['profile'][3:]==name)
++        assert len(g)==96 and len(v)==3 and all(x['ok']=='1' for x in g)
++        def med(k):return st.median(int(x[k]) for x in g)
++        data[us,mode]=dict(profile=name,rounds=' / '.join(str(i) for _,i in v),iops=st.median(i for _,i in v),
++            target=med('target_progress'),issue=med('first_issue'),late=med('issue_slip'),
++            exact=sum(int(x['issue_slip'])==0 for x in g) if mode.endswith('_on') else None,
++            notify=med('fetch_notify'),dma=med('dma_span'))
++with (p/'comparison.csv').open('w') as f:
++    w=csv.DictWriter(f,fieldnames=next(iter(data.values())).keys());w.writeheader();w.writerows(data.values())
++out=['''<!doctype html><html lang="zh"><meta charset="utf-8"><title>NM37 · 时间控制消融</title>
++<style>body{margin:3% auto;max-width:980px;padding:0 2%;font:16px/1.6 system-ui;color:#17314a}section{background:#f0f5fa;padding:14px;border-radius:12px}svg{width:100%;font:14px system-ui;fill:#183044}table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:14px}td,th{padding:6px;text-align:right;border-bottom:1px solid #d4dfe7}td:first-child{text-align:left}tr:hover{background:#eef6fc}small{color:#49627b}</style>
++<small>NM37 · 香山 Linux · Intel P4510 · 4 KiB 顺序读 · QD1</small>
++<h1>后端等待超过服务时间时，冻结 DUT 能否维持首拍时刻？</h1>
++<p>放行与冻结仅切换物理读等待窗口。服务时间从取完命令起算。外设可见时刻由桥调度，SSD 内部继续运行。单次启动，三轮打乱顺序，每档 96 次读。</p>''']
++for field,title,labels,top in [('iops','香山 fio 吞吐量（IOPS）',list(modes),200),('exact','设定 30,000 周期时准时发出首拍的请求数（每档 96 次）',list(modes)[2:],96)]:
++    out.append('<h3>'+title+'</h3><section>')
++    for m in labels:out.append(f'<span style="color:{colors[list(modes).index(m)]}">■ {modes[m]}　</span>')
++    out.append('<svg viewBox="0 0 880 222">')
++    for j,u in enumerate(waits):
++        for i,m in enumerate(labels):
++            n=data[u,m][field]; x=110+220*j+(i-(len(labels)-1)/2)*45; h=n/top*145
++            out.append(f'<rect x="{x-18}" y="{178-h}" width="36" height="{h}" fill="{colors[list(modes).index(m)]}"/><text x="{x}" y="{170-h}" text-anchor="middle">{n}</text>')
++        out.append(f'<text x="{110+220*j}" y="205" text-anchor="middle">+{u:,} μs</text>')
++    out.append('</svg></section>')
++out.append('<h3>各档中位数与三轮吞吐量</h3><p>h 后的数字为主机附加等待微秒数。周期列按请求取中位数，首拍和通知均相对取完命令。服务时间为 0 时未指定准时目标。</p><div style="overflow:auto"><table><tr><th>配置</th><th>三轮 IOPS</th><th>窗口推进</th><th>首拍</th><th>DMA 跨度</th><th>通知</th><th>准时数</th></tr>')
++for d in data.values():
++    out.append('<tr>'+''.join('<td>'+('—' if x is None else str(x))+'</td>' for x in [d[k] for k in ['profile','rounds','target','issue','dma','notify','exact']])+'</tr>')
++out.append('</table></div><small>'+p.name+' · 同一比特流，单次启动。IOPS 采用目标时间，未测跨启动重复性。</small></html>')
++(p/'report.html').write_text('\n'.join(out))
+diff --git a/paper/bridge.svh b/paper/bridge.svh
+new file mode 100644
+index 0000000..0024047
+--- /dev/null
++++ b/paper/bridge.svh
+@@ -0,0 +1,22 @@
++// Arm one PART3 from the preceding PART2 reply. Bit 26 in word9 is
++// outside the command, interrupt and size fields. All other events block.
++reg armed, outstanding, held_empty;
++wire passthrough = armed && hPort_hBits_request[7:0]==8'd21 && !outstanding;
++wire answered = seen != ack;
++wire pending = !answered && (outstanding ||
++                (hPort_toHost_hValid && has && !passthrough));
++wire permit = run && (outstanding ? !has : (!has || passthrough || answered));
++wire fire = hPort_toHost_hValid && hPort_fromHost_hReady && permit;
++wire deliver = answered && !held_empty && (outstanding || has);
++always @(posedge clock) begin
++  if(reset) begin
++    armed<=0; outstanding<=0; held_empty<=0;
++  end else begin
++    // Backpressure must not convert an already valid empty token into a reply.
++    if(fire) held_empty<=0;
++    else if(outstanding && hPort_fromHost_hValid && permit && !answered) held_empty<=1;
++    if(fire && has) armed<=hPort_hBits_request[7:0]==8'd19 && word9[26];
++    if(fire && passthrough) outstanding<=1;
++    else if(fire && deliver) outstanding<=0;
++  end
++end
+diff --git a/paper/build_bit b/paper/build_bit
+new file mode 100755
+index 0000000..8b91eb3
+--- /dev/null
++++ b/paper/build_bit
+@@ -0,0 +1,23 @@
++#!/bin/bash
++set -euo pipefail
++cd "$(dirname "$0")"/..
++d=build/paper
++base=build/fsnvme16/nm37_nociv_timing
++mkdir -p "$d"
++exec 8>"$d/bit.lock"
++flock -n 8
++echo $$ >"$d/pid"
++echo running >"$d/exit"
++trap 'echo "$?" >"$d/exit"' EXIT
++echo preflight >"$d/stage"
++bash paper/test
++tclsh tests/link_guard.tcl
++cp "$base"/{pipe.sv,role_top.sv,shell.dcp} "$d/"
++sed -e "1cset root [list $PWD]" -e "s|$base|$d|g;s|build/fsnvme16/FireSim-generated.sv|$d/FireSim-generated.sv|" "$base/build.tcl" >"$d/build.tcl"
++sed "s|$base|$d|g" "$base/link.tcl" >"$d/link.tcl"
++sha256sum paper/{bridge.svh,generate.py,tb.sv} "$d"/{FireSim-generated.sv,build.tcl,link.tcl,pipe.sv,role_top.sv,shell.dcp} nm37/{guard.tcl,floorplan.xdc,synth.xdc} nvme/remote132/timing/implement.tcl >"$d/inputs.sha256"
++(cd "$d"; /opt/Xilinx_2020.2/Vivado/2020.2/bin/vivado -mode batch -source build.tcl -nojournal -log vivado.log)
++test "$(cat "$d/stage")" = done
++sha256sum -c "$d/inputs.sha256"
++test -s "$d/system.ltx"
++sha256sum "$d/system.bit" >"$d/system.bit.sha256"
+diff --git a/paper/check.py b/paper/check.py
+new file mode 100644
+index 0000000..f5d8be2
+--- /dev/null
++++ b/paper/check.py
+@@ -0,0 +1,67 @@
++import csv,re,sys,statistics as st
++from pathlib import Path
++sys.path.insert(0,str(Path(__file__).resolve().parent))
++from plan import matrix,profiles
++from verify132 import records,verify,need,save
++
++def analyze(root,mode):
++    plan=dict(matrix(mode))
++    runs=verify(root,30,plan=plan)
++    text=(root/'console.log').read_text(errors='replace').replace('\r','')
++    with (root/'io.csv').open() as f:
++        data=[{k:int(v) if k!='profile' else v for k,v in x.items()} for x in csv.DictReader(f)]
++    rows=[]
++    for run in runs:
++        name=run['profile']
++        free='_free_' in name
++        svc,gap,irq,us,_=plan[name]
++        block=text.split('SDP_CASE_BEGIN '+name+'\n')[1].split('SDP_CASE_END '+name+'\n')[0]
++        need(len(records(block,'ARM '))==32*int(free),name+' bridge arm count')
++        need(records(block,'CONTROL ')==[dict(sleep_us=us,defer=0)],name+' configuration')
++        rate=re.search(r'\bread: IOPS=([0-9.]+)([kK]?),',block)
++        need(rate is not None,name+' missing fio rate')
++        run['iops']=round(float(rate[1])*(1000 if rate[2] else 1))
++        def index(prefix):
++            entries=records(block,prefix)
++            tab={(r['fetch'],r['cid']):r for r in entries}
++            need(len(tab)==len(entries)==32,name+' '+prefix)
++            return tab
++        samples=index('FREEZE ')
++        releases=index('RELEASE ')
++        previous=-1
++        for io in data:
++            if io['profile']!=name:continue
++            key=io['fetch'],io['cid']
++            f=samples.pop(key);r=releases.pop(key)
++            need(f['lba']==io['lba'] and f['submit']==io['fetch'] and
++                 f['h0']<f['h1']<f['h2'] and f['sleep_ns']>=us*1000 and
++                 f['physical_ns']>=io['host_ns'] and previous<f['t0']<=f['t1']<=f['t2'],name+' counters')
++            previous=f['t2']
++            dt=f['t2']-f['t0']
++            release=r['first_issue']-io['fetch']
++            need(r['gaps']==io['beats']-1 and r['first_issue']<io['first_ack'],name+' DMA trace')
++            rows.append(dict(**io,free=int(free),service=svc,gap=gap,irq=irq,sleep_us=us,
++                slept_ns=f['sleep_ns'],host_progress=f['h2']-f['h0'],target_io=f['t1']-f['t0'],
++                target_sleep=f['t2']-f['t1'],target_progress=dt,first_issue=release,
++                issue_slip=release-svc,dma_span=io['last_ack']-io['first_ack'],min_gap=r['min_gap'],
++                cq_notify=io['notify']-io['cq_ack'],fetch_notify=io['notify']-io['fetch'],
++                ok=int((dt>0 if free else dt==0) and release>=svc and r['min_gap']>=gap)))
++    save(root/'paper_io.csv',rows)
++    summary=[]
++    for label in profiles(mode):
++        group=[r for r in rows if r['profile'].split('_',1)[1]==label]
++        cases=[r for r in runs if r['profile'].split('_',1)[1]==label]
++        need(len(group)==96 and len(cases)==3,label+' incomplete')
++        result=dict(profile=label,n=len(group),passed=sum(r['ok'] for r in group),
++                    iops=st.median(r['iops'] for r in cases),max_slip=max(r['issue_slip'] for r in group))
++        for key in ['service','gap','irq','sleep_us','slept_ns','host_progress','target_io','target_sleep','target_progress','first_issue','issue_slip','dma_span','min_gap','cq_notify','fetch_notify']:
++            result[key]=st.median(r[key] for r in group)
++        result['p95_fetch_notify']=st.quantiles([r['fetch_notify'] for r in group],n=100,method='inclusive')[94]
++        summary.append(result)
++        print(label,'passed',result['passed'],'target',result['target_progress'],'issue',result['first_issue'],'DMA',result['dma_span'],'notify',result['cq_notify'])
++    save(root/'paper_summary.csv',summary)
++    save(root/'runs.csv',runs)
++    need(all(r['ok'] for r in rows),'inspect paper_io.csv for clock or scheduling violations')
++    print('PASS',mode,len(rows),'reads')
++if __name__=='__main__':
++    analyze(Path(sys.argv[1]),Path(__file__).with_name('mode').read_text().strip())
+diff --git a/paper/collect b/paper/collect
+new file mode 100755
+index 0000000..dcfb907
+--- /dev/null
++++ b/paper/collect
+@@ -0,0 +1,26 @@
++#!/bin/bash
++set -euo pipefail
++cd "$(dirname "$0")"/..
++mode=${1:?curve, ablate, qd or firstbeat}
++[[ $mode == curve || $mode == ablate || $mode == qd || $mode == firstbeat ]] || exit 2
++host=yanjiarun@10.128.157.132
++opts=(-i "$HOME/.ssh/id_rsa_132" -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15)
++remote="sdp_nm37_w16/paper_$mode/results"
++id=${2:-$(ssh "${opts[@]}" -p 2222 "$host" "cd $remote && ls -1 | sort | tail -1")}
++[[ $id =~ ^[0-9]{8}T[0-9]{6}Z-[0-9]+$ ]] || { echo 'No run found'; exit 1; }
++d="$PWD/build/paper/$mode"
++mkdir -p "$d/results"
++out=$(mktemp -d "$d/results/$id.XXXXXX")
++echo "$out"
++ssh "${opts[@]}" -p 2222 "$host" "cd $remote/$id && test -f exit || { echo 'No exit record'; exit 1; }"
++scp -q "${opts[@]}" -P 2222 -r "$host:$remote/$id" "$out/"
++cd "$out/$id"
++cmp software.sha256 "$d/software.sha256"
++cmp hardware.sha256 "$d/hardware.sha256"
++[[ $(cat exit) == 0 ]] || { tail -20 run.log; exit 1; }
++mkdir recheck
++cp console.log memory_stats0.csv recheck/
++python3 -I "$d/check.py" recheck
++for f in paper_summary.csv paper_io.csv runs.csv io.csv summary.csv;do cmp "$f" "recheck/$f";done
++if [[ $mode != qd && $mode != firstbeat ]];then python3 -I "$d/../../../paper/effects.py" recheck/paper_io.csv >effects.csv;fi
++echo "Verified $PWD/paper_summary.csv"
+diff --git a/paper/collect_qd b/paper/collect_qd
+new file mode 100755
+index 0000000..72bac64
+--- /dev/null
++++ b/paper/collect_qd
+@@ -0,0 +1,23 @@
++#!/bin/bash
++set -euo pipefail
++cd "$(dirname "$0")"/..
++variant=${VARIANT:-qd}
++[[ $variant == qd || $variant == firstbeat ]] || exit 2
++if (($#==0)); then
++ ids=$(ssh -i "$HOME/.ssh/id_rsa_132" -o BatchMode=yes -o IdentitiesOnly=yes -p 2222 yanjiarun@10.128.157.132 "cd sdp_nm37_w16/paper_$variant/results && ls -1 | sort | tail -3")
++ mapfile -t boots <<<"$ids"
++else
++ boots=("$@")
++fi
++[[ ${#boots[@]} == 3 ]] || { echo 'Expected three run IDs';exit 1; }
++dest=$(mktemp -d build/paper/$variant/analysis.XXXXXX)
++dirs=()
++for id in "${boots[@]}"; do
++ [[ $id =~ ^[0-9]{8}T[0-9]{6}Z-[0-9]+$ ]] || exit 1
++ bash paper/collect "$variant" "$id" | tee "$dest/$id.log"
++ result=$(sed -n 's|^Verified \(.*\)/paper_summary.csv$|\1|p' "$dest/$id.log")
++ [[ -n $result ]] || exit 1
++ dirs+=("$result")
++done
++python3 paper/qd_report.py "${dirs[@]}" | tee "$dest/three_boot.csv"
++echo "$dest/three_boot.csv"
+diff --git a/paper/curve_report.py b/paper/curve_report.py
+new file mode 100644
+index 0000000..be409f2
+--- /dev/null
++++ b/paper/curve_report.py
+@@ -0,0 +1,39 @@
++"""Generate a standalone report from a checked paper_curve run."""
++from pathlib import Path
++from collections import defaultdict
++import csv,sys,statistics as st
++p=Path(sys.argv[1])
++def data(name):
++    with (p/name).open() as f:return list(csv.DictReader(f))
++s={x['profile']:x for x in data('paper_summary.csv')}
++runs=defaultdict(list)
++for r in data('runs.csv'): runs[r['profile'][3:]].append(int(r['iops']))
++io=data('paper_io.csv')
++assert len(io)==3168 and len(s)==33 and all(len(runs[k])==3 for k in s)
++assert all(int(x['ok']) and int(x['target_io'])==int(x['target_sleep'])==0 for x in io)
++for a,b in [('first_issue','service'),('min_gap','gap'),('cq_notify','irq')]:
++    assert all(int(x[a])==max(6,int(x[b])) for x in io)
++html=['''<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>NM37 · NVMe 时间控制</title>
++<style>body{font:16px/1.6 system-ui;color:#183044;max-width:1080px;margin:3% auto;padding:0 2%}small,footer{color:#476278}main{display:grid;grid-template-columns:repeat(auto-fit,minmax(350px,1fr));gap:18px}section{padding:16px;background:#f0f6f8;border-radius:10px}b{color:#006758}h3{margin:0}svg{width:100%;font:13px system-ui;fill:#183044}table{border-collapse:collapse;font-size:14px;width:100%;font-variant-numeric:tabular-nums}td,th{text-align:right;padding:5px;border-bottom:1px solid #d2dfe6}td:first-child,th:first-child{text-align:left}tr:hover{background:#e2f5ed}@media print{section,tr{break-inside:avoid}}</style>
++<small>NM37 / 香山 Linux / Intel P4510 / QD1 / FASED 30 cycles</small>
++<h1>真实 NVMe 读取的目标时间控制</h1>''',f'<p>实验 {p.name} · 33 种配置 × 3 轮 × 32 次读。<b>3,168 次读的后端访问与额外等待窗口内目标周期增量均为零。</b> 全部配置逐请求复核通过。</p><main>']
++def panel(title,keys,x,y,unit,caption,color='#08796e'):
++    vals=[float(s[k][y]) for k in keys]
++    html.append(f'<section><h3>{title}</h3><small>{unit} · 横轴为离散档位</small><svg viewBox="0 0 480 220">')
++    w=470/len(keys)
++    for i,(k,v) in enumerate(zip(keys,vals)):
++        h=150*v/max(vals);cx=5+(i+.5)*w
++        html.append(f'<rect x="{cx-w*.32}" y="{180-h}" width="{w*.64}" height="{h}" rx="3" fill="{color}"/><text text-anchor="middle" x="{cx}" y="{173-h}">{v:,.0f}</text><text text-anchor="middle" x="{cx}" y="203">{float(s[k][x]):g}</text>')
++    html.append('</svg>'+caption+'</section>')
++panel('主机额外等待与香山吞吐量',['base','host100','host1000','host10000','host100000'],'sleep_us','iops','等待 μs → fio IOPS','额外等待由 0 增至 100 ms，两个端点的 IOPS 中位数相同。')
++panel('服务时间与香山吞吐量',['svc0','svc1000','svc10000','base','svc100000','svc300000','svc1000000'],'service','iops','服务周期 → fio IOPS','低延迟区间吞吐量变化小，到 100 万周期时降至 40 IOPS。')
++panel('4 KiB 数据传输跨度',['gap0','gap8','gap32','gap64','gap128','gap256','gap512'],'gap','dma_span','最小间隔设置 → 首末拍 ACK 间的周期数','间隔 256 时，8 KiB 跨度为 77,460.5 周期，约为 4 KiB 的两倍。','#315b9b')
++panel('通知延迟与控制器路径耗时',['irq0','base','irq100','irq1000','irq10000','irq100000'],'irq','fetch_notify','通知延迟设置 → 取完命令至通知的周期数','通知延迟由 CQ 写入确认起算，其他阶段的抖动会影响总耗时。','#315b9b')
++html.append('''</main><h2>逐请求控制精度</h2><p>在已测档位，首拍发出偏移、每次请求的最小 DMA 间隔、CQ 确认至通知延迟均等于 max(配置值, 6)。服务和通知仅在 0 与较大非零档位测试，尚不能确定 1 至 5 周期的行为。最小间隔不代表每拍实际耗时。</p>
++<h2>全部配置</h2><p>基线为 4 KiB 顺序读，服务 30,000、间隔 2、通知 20 周期。rand4 为 128 KiB 范围随机读，seq8 为 8 KiB 顺序读。表中时长为每组 96 次请求的目标周期中位数，末列为第 95 百分位。</p><div style="overflow:auto"><table><thead><tr>''')
++html.extend('<th>'+x+'</th>' for x in ['配置','三轮 IOPS','首拍偏移','最小间隔','DMA 跨度','通知延迟','取命令至通知','P95'])
++html.append('</tr></thead>')
++for k,r in s.items():
++    html.append(f'<tr><td>{k}</td><td>'+ ' / '.join(map(str,runs[k]))+'</td>'+''.join(f'<td>{float(r[a]):,.1f}</td>' for a in ['first_issue','min_gap','dma_span','cq_notify','fetch_notify','p95_fetch_notify'])+'</tr>')
++html.append('</table></div><footer>单次 Linux 启动，三轮打乱顺序。未测独立冷启动间差异。控制的是目标可见时刻，未停止 SSD 内部时钟。IOPS 来自香山 fio，未按宿主墙钟折算。</footer></html>')
++(p/'report.html').write_text('\n'.join(html))
+diff --git a/paper/deploy b/paper/deploy
+new file mode 100755
+index 0000000..ccb0252
+--- /dev/null
++++ b/paper/deploy
+@@ -0,0 +1,28 @@
++#!/bin/bash
++set -euo pipefail
++cd "$(dirname "$0")"/..
++mode=${1:?curve, ablate, qd or firstbeat}
++[[ $mode == curve || $mode == ablate || $mode == qd || $mode == firstbeat ]] || exit 2
++root=build/paper
++d=$root/$mode
++exec 8>"$d.lock";flock -n 8
++remote=(ssh -i "$HOME/.ssh/id_rsa_132" -o BatchMode=yes -o IdentitiesOnly=yes -p 2222 -o ConnectTimeout=15 yanjiarun@10.128.157.132)
++tag=paper-${mode}-$(date -u +%Y%m%dT%H%M%SZ)-$$
++if [[ $mode != curve ]];then
++ while [[ $(cat "$root/exit") == running ]]; do kill -0 "$(cat "$root/pid")"; sleep 60;done
++ [[ $(cat "$root/exit") == 0 && $(cat "$root/stage") == done && $(cat "$root/sim/exit") == 0 ]]
++ sha256sum -c "$root/inputs.sha256" "$root/system.bit.sha256" --quiet
++ cmp "$root/FireSim-generated.sv" "$root/sim/FireSim-generated.sv"
++ cp "$root/system.bit" "$d/"
++ grep -m1 -A2 'WNS(ns)' "$root/timing.rpt" >"$d/timing.txt"
++ (cd "$d"; sha256sum system.bit timing.txt >hardware.sha256)
++else
++ cp build/fsnvme16/trace132_timing/{system.bit,timing.txt,hardware.sha256} "$d/"
++fi
++cd "$d"
++sha256sum -c software.sha256 hardware.sha256 --quiet
++python3 -c 'import control;control.bit_check(control.HERE/"system.bit")'
++mapfile -t names < <(awk '{print $2}' software.sha256 hardware.sha256)
++"${remote[@]}" "test \$(hostname) = debian-qdma-dev && cd sdp_nm37_w16 && mkdir $tag"
++tar czf - "${names[@]}" software.sha256 hardware.sha256 | "${remote[@]}" "cd sdp_nm37_w16/$tag && tar xzf -"
++"${remote[@]}" "set -e; cd sdp_nm37_w16/$tag; sha256sum -c software.sha256 hardware.sha256 --quiet; python3 -I control.py inspect; python3 selftest.py; cd ..; ln -s $tag $tag.link; mv -Tf $tag.link paper_$mode; echo STAGED $tag"
+diff --git a/paper/effects.py b/paper/effects.py
+new file mode 100644
+index 0000000..d8b08e4
+--- /dev/null
++++ b/paper/effects.py
+@@ -0,0 +1,32 @@
++"""Paired, within-block descriptive contrasts. Input is raw checked CSV."""
++from pathlib import Path
++from statistics import median
++import csv,sys
++from collections import defaultdict
++raw=Path(sys.argv[1])
++groups=defaultdict(list)
++for r in csv.DictReader(raw.open()):
++    block,label=r.pop('profile').split('_',1)
++    x={k:int(v) for k,v in r.items()}
++    x['target_progress']=x['target_io']+x.get('target_extra',x.get('target_sleep',0))
++    x['late_irq']=x['notify']-x['irq_due']
++    x['first_issue']=x.get('first_issue_offset',x.get('first_issue'))
++    groups[block,label].append(x)
++labels=sorted(set(k[1] for k in groups))
++blocks=['b1','b2','b3']
++if not labels or any(len(groups[b,l])!=32 for l in labels for b in blocks):raise ValueError('incomplete blocks')
++w=csv.writer(sys.stdout)
++w.writerow(['condition','reference','metric',*blocks,'median_delta'])
++def contrast(a,b):
++    for key in ('target_progress','first_issue','issue_slip','min_gap','dma_span','cq_notify','late_irq','fetch_notify'):
++        def value(block,label):return median(x[key] for x in groups[block,label])
++        diff=[value(block,a)-value(block,b) for block in blocks]
++        w.writerow([a,b,key,*diff,median(diff)])
++for name in labels:
++    if name.startswith(('free_','stop_')):
++        if name.startswith('free_'):contrast(name,name.replace('free_', 'stop_'))
++        if '_on_' in name:contrast(name,name.replace('_on_', '_off_'))
++    else:
++        ref=name.split('_')[0]+'_base' if name.startswith(('seq8_','rand4_')) and not name.endswith('_base') else 'base'
++        if name!=ref:contrast(name,ref)
++print('max IRQ lateness (cycles)',max(x['late_irq'] for group in groups.values() for x in group),file=sys.stderr)
+diff --git a/paper/firstbeat.py b/paper/firstbeat.py
+new file mode 100644
+index 0000000..6de17ba
+--- /dev/null
++++ b/paper/firstbeat.py
+@@ -0,0 +1,59 @@
++"""Experimental scheduler. Generate an isolated software variant, never change the board kit."""
++from pathlib import Path
++src=Path('build/paper/qd')
++dst=src.parent/'firstbeat'
++dst.mkdir(exist_ok=True)
++def change(s,a,b):
++    assert s.count(a)==1,a
++    return s.replace(a,b)
++h=(src/'controller.h').read_text()
++h=change(h,'struct Job {','''struct Job {
++  u64 issue=0,previous=0,min_gap=UINT64_MAX,first=0,last=0;
++  unsigned beats=0,gaps=0;''')
++h=change(h,'  Job job;', '''  Job job;
++  // Temporarily lend a single payload beat to an eligible younger I/O.
++  // Restore the older owner on its B response, preserving FIFO completion.
++  int borrowed=-1;''')
++h=change(h,'jobs.clear();','borrowed=-1;jobs.clear();')
++h=change(h,'      case PAYLOAD:{','''      case PAYLOAD:{
++        if(job.q==1 && job.done && borrowed<0){
++          for(unsigned i=0;i<jobs.size();++i){
++            auto &next=jobs[i];
++            if(next.q!=1 || next.status || next.done || next.bytes.size()<=32 || next.due>now)continue;
++#ifdef SDP_PAUSE
++            if(next.deferred)continue;
++#endif
++            borrowed=int(i);
++            std::swap(job,next);
++            break;
++          }
++        }''')
++h=change(h,'          job.done+=chunk;', '''          job.done+=chunk;
++          if(borrowed>=0){
++            ensure(job.done<job.bytes.size(),"unexpected short read");
++            std::swap(job,jobs.at(borrowed));
++            borrowed=-1;
++          }''')
++(dst/'controller.h').write_text(h)
++s=(src/'driver.cc').read_text()
++a=s.index('    static u64 first=0,last=0;')
++b=s.index('    auto r=dev->event(kind,info,t);',a)
++# Keep the generated bridge arm condition when replacing counters.
++arm=s[s.index('    const bool arm=',a):b]
++s=s[:a]+'''    if(data){
++      auto &j=dev->job;
++      if(!j.beats)j.first=t;
++      j.last=t;++j.beats;j.previous=t;
++    }
++#endif
++'''+arm+s[b:]
++s=change(s,'      observe_issue(*dev,t);','''    {
++      auto &j=dev->job;
++      if(!j.done)j.issue=t;
++      else {ensure(t>=j.previous,"DMA order");j.min_gap=std::min(j.min_gap,t-j.previous);++j.gaps;}
++    }''')
++s=change(s,'dev->job.cid,first_issue,gaps,min_gap','dev->job.cid,dev->job.issue,dev->job.gaps,dev->job.min_gap')
++s=change(s,'j.due,first,last,beats,t,dev->irq_due[1]);\n      beats=0;', 'j.due,j.first,j.last,j.beats,t,dev->irq_due[1]);')
++s=change(s,'"remote132/pause/instrument.h"','"instrument.h"')
++(dst/'instrument.h').write_text(Path('nvme/remote132/pause/instrument.h').read_text().split('static u64 previous_ack')[0])
++(dst/'driver.cc').write_text(s)
+diff --git a/paper/generate.py b/paper/generate.py
+new file mode 100644
+index 0000000..818aab9
+--- /dev/null
++++ b/paper/generate.py
+@@ -0,0 +1,22 @@
++from pathlib import Path
++import re
++g=Path('build/fsnvme16')
++d=Path('build/paper')
++d.mkdir(parents=True,exist_ok=True)
++src=(g/'FireSim-generated.sv').read_text()
++start=src.index('module SdpBridgeModule(')
++end=src.index('endmodule',start)+9
++b=src[start:end]
++def sub(pattern,new,count=1):
++    global b
++    b,n=re.subn(pattern,lambda m:new(m) if callable(new) else new,b)
++    if n!=count:raise ValueError(pattern)
++sub(r'  wire  pending = .*\n  wire  permit = .*',Path('paper/bridge.svh').read_text())
++sub(r'assign hPort_hBits_reply = has ', 'assign hPort_hBits_reply = deliver ')
++sub(r'else if \(hPort_fromHost_hValid & hPort_fromHost_hReady & has\)', 'else if (fire && deliver)')
++sub(r'event[0-4] <= hPort_hBits_request',lambda m:'if (!outstanding) '+m[0],5)
++# Keep the original BAR register and event layout. Bump HELLO to reject a mismatched driver.
++src=src[:start]+b+src[end:]
++assert src.count("64'h4e564d450001")==1
++(d/'FireSim-generated.sv').write_text(src.replace("64'h4e564d450001","64'h4e564d450002"))
++(d/'bridge.sv').write_text(src[src.index('module MCRFile_3('):start]+b+'\n')
+diff --git a/paper/hierarchy.tcl b/paper/hierarchy.tcl
+new file mode 100644
+index 0000000..c4f0d05
+--- /dev/null
++++ b/paper/hierarchy.tcl
+@@ -0,0 +1,6 @@
++open_checkpoint route.dcp
++if {[catch {report_utilization -hierarchical -hierarchical_depth 18 -file paper_hierarchy.rpt} msg]} {
++  puts $msg
++  report_utilization -hierarchical -file paper_hierarchy.rpt
++}
++exit
+diff --git a/paper/overlay.py b/paper/overlay.py
+new file mode 100644
+index 0000000..7fca004
+--- /dev/null
++++ b/paper/overlay.py
+@@ -0,0 +1,60 @@
++"""Generate a private driver for each experiment, leaving existing kits unchanged."""
++from pathlib import Path
++import sys
++d=Path(sys.argv[1])
++d.mkdir(parents=True,exist_ok=True)
++ablate=sys.argv[2] in ('ablate','qd')
++driver=Path('nvme/driver.cc').read_text()
++controller=Path('nvme/controller.h').read_text()
++suite=Path('nvme/remote132/suite.h').read_text()
++if ablate:
++    controller=controller.replace('0x4e564d450001ULL','0x4e564d450002ULL')
++    driver=driver.replace('using namespace fsnv;', '''using namespace fsnv;
++static bool pass_read=false;''').replace('  limit=200000;', '''  pass_read=number(args,"flow",0);
++  limit=200000;''')
++    driver=driver.replace('    auto r=dev->event(kind,info,t);','''    const bool arm=pass_read && kind==19 && dev->state==Controller::FETCH &&
++                   dev->workq==1 && dev->fetched==48;
++    auto r=dev->event(kind,info,t);
++    if(arm){r[9]|=1u<<26;fprintf(stderr,"ARM t=%lu\\n",t);}''')
++    suite=suite.replace('    const auto &sweep=', '''    pass_read=name.find("_free_")!=std::string::npos;
++    const auto &sweep=''').replace('    measuring=false;', '    pass_read=false;measuring=false;')
++driver=driver.replace('"remote132/suite.h"','"suite.h"')
++driver=driver.replace('static std::string line;', '''static std::string line;
++#ifdef SDP_SUITE132
++static std::string checkpoint;
++static unsigned long progress=0;
++#endif''')
++driver=driver.replace('      suite_marker(line,*dev);','''      ++progress;
++      if(line.starts_with("SDP_") || line.starts_with("Run status group") ||
++         line.starts_with("   READ:")) checkpoint=line;
++      suite_marker(line,*dev);''')
++driver=driver.replace('    while(true){\n      for(auto *b:registry', '''#ifdef SDP_SUITE132
++    unsigned long observed=0;
++    u64 last_tick=0;
++    unsigned warnings=0;
++#endif
++    while(true){
++      for(auto *b:registry''')
++driver=driver.replace('        if(!image.empty() && phase==0',r'''        if(phase>=4 && phase<6){
++          if(progress!=observed || t<last_tick){
++            observed=progress;last_tick=t;warnings=0;
++          }else if(t-last_tick >= (warnings+1)*250000000ULL){
++            snapshot(t);
++            fprintf(stderr,"[GUEST_QUIET] last=%s partial=%s silent_cycles=%lu reads=%lu commits=%lu irq=%lu jobs=%zu state=%u\n",
++                    checkpoint.c_str(),line.c_str(),t-last_tick,u64(dev->reads),u64(dev->commits),
++                    u64(dev->interrupts),dev->jobs.size(),unsigned(dev->state));
++            if(++warnings>=4){expired=true;return 32;}
++          }
++        }
++        if(!image.empty() && phase==0''')
++assert 'unsigned long observed=0;' in driver and '[GUEST_QUIET]' in driver
++(d/'suite.h').write_text(suite)
++(d/'controller.h').write_text(controller)
++(d/'driver.cc').write_text(driver)
++v=Path('nvme/remote132/verify132.py').read_text()
++v=v.replace('        need(sorted((p[',"""        bs=8192 if '_seq8_' in name else 4096
++        if '_rand4_' in name:need([p['lba'] for p in physical]!=list(range(0,256,8)),name+' missing randomization')
++        need(sorted((p[""").replace('i*8,4096','i*(bs//512),bs').replace("io['bytes']==4096","io['bytes']==bs").replace("io['beats']>=128","io['beats']>=bs//32").replace("io['fetch']<io['due']","io['fetch']<=io['due']").replace('checked 4 KiB reads','checked reads')
++if sys.argv[2]=='qd':
++    v=v.replace("depth={'qd4':4,'qd16':16}.get(name,1)", "depth=16 if '_q16_' in name else 4 if '_q4_' in name else {'qd4':4,'qd16':16}.get(name,1)")
++(d/'verify132.py').write_text(v)
+diff --git a/paper/pack b/paper/pack
+new file mode 100755
+index 0000000..3cced23
+--- /dev/null
++++ b/paper/pack
+@@ -0,0 +1,25 @@
++#!/bin/bash
++set -euo pipefail
++cd "$(dirname "$0")"/..
++mode=${1:?curve, ablate or qd}
++[[ $mode == curve || $mode == ablate || $mode == qd ]] || exit 2
++d=build/paper/$mode
++mkdir -p "$d"
++exec 8>"$d.lock"; flock -n 8
++g=build/fsnvme16
++sha256sum -c linux/images.sha256 "$g/nm37_nociv_timing/inputs.sha256" --quiet
++python3 paper/overlay.py "$d" "$mode"
++python3 paper/plan.py "$d" "$mode"
++TARGET_HZ=50000000 python3 linux/tools/image.py fsnvme "$d" --pause132
++python3 - "$d" <<'PY'
++from pathlib import Path
++import subprocess,sys
++d=Path(sys.argv[1])
++data=(d/'linux.bin').read_bytes()
++guest=(d/'pause_guest.sh').read_bytes()
++assert guest in data and b'--readonly' in guest
++subprocess.run(['busybox','sh','-n'],input=b'case x in\n'+guest+b'\nesac\n',check=True)
++PY
++g++ -std=c++20 -O1 -Wall -Werror -static -DSDP_SUITE132 -DSDP_PAUSE -I"$d" -Ihost -Invme -I"$g" -Ivendor/firesim/sim/midas/src/main/cc "$d/driver.cc" "$g/mmio.cc" build/NanhuSDP/{main,entry}.o build/NanhuSDP/{core,bridges}/*.o -lpthread -lgmp -lrt -o "$d/bar"
++cp nvme/remote132/{control.py,program.tcl,selftest.py} nm37/pci.py nvme/device.py paper/{plan.py,check.py,run.sh} "$d"
++(cd "$d"; bash -n run.sh; python3 selftest.py; sha256sum bar linux.hex mode target_hz control.py program.tcl verify132.py selftest.py pci.py device.py plan.py check.py run.sh >software.sha256)
+diff --git a/paper/partial_curve.py b/paper/partial_curve.py
+new file mode 100644
+index 0000000..2dc921a
+--- /dev/null
++++ b/paper/partial_curve.py
+@@ -0,0 +1,50 @@
++"""Diagnostic analysis of an interrupted curve run. Never reports suite success."""
++from pathlib import Path
++import csv,sys,re,statistics as st
++from plan import matrix,profiles
++sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'build/paper/curve'))
++from verify132 import records,need,save
++root=Path(sys.argv[1])
++log=(root/'console.log').read_text(errors='replace').replace('\r','')
++need((root/'exit').read_text().strip()!='0','use check.py for successful runs')
++with (root/'memory_stats0.csv').open() as f:
++    stats=list(csv.DictReader(f))
++print({k:stats[-1][k] for k in ['totalReads','totalWrites','rrespError','brespError','hostReadsOutstanding','hostWritesOutstanding']})
++cases=log.split('SDP_CASE_BEGIN ')[1:]
++rows=[]
++runs=[]
++for part,(name,(svc,gap,irq,us,_)) in zip(cases,matrix('curve')):
++    need(part.startswith(name+'\n') and f'PROFILE {name} service={svc} gap={gap} irq={irq} wait=0' in part,name)
++    if 'SDP_CASE_END '+name+'\n' not in part:
++        print('incomplete',name,len(records(part,'IO ')))
++        break
++    a,end=part.split('SDP_CASE_END '+name+'\n')
++    before,after=[records(s,'BOUNDARY ')[0] for s in (a,end)]
++    need(all(after[k]-before[k]==32 for k in ['reads','commits']),name)
++    g=records(a,'SDP_NVME_IRQ ')[0]
++    need(g['after']>g['before'] and 'err= 0:' in a and 'iodepth=1' in a and 'total=32,0,0,0' in a,name)
++    iops=int(re.search(r'\bread: IOPS=(\d+),',a)[1])
++    bs=8192 if 'seq8' in name else 4096
++    groups=[records(a,p) for p in ['FREEZE ','PHYSICAL_READ ','NVME_READ q=1 ','RELEASE ','IO ','NVME_CQ q=1 ']]
++    need(all(len(x)==32 for x in groups),name)
++    lbas=[p['lba'] for p in groups[1]]
++    need(sorted(lbas)==list(range(0,bs//16,bs//512)) and (lbas!=sorted(lbas))==('rand4' in name),name+' LBA')
++    block,label=name.split('_',1)
++    runs.append(dict(name=name,iops=iops))
++    for f,p,c,r,i,e in zip(*groups):
++        need(f['fetch']==c['fetch']==r['fetch']==i['fetch'] and f['cid']==c['cid']==r['cid']==i['cid']==e['cid'],name+' key')
++        need(p['n']==c['bytes']==i['bytes']==bs and p['lba']==f['lba']==c['lba'] and e['status']==i['status']==0,name)
++        need(f['h2']>f['h1']>f['h0'] and f['sleep_ns']>=us*1000 and i['due']==c['due']==i['fetch']+svc and r['gaps']==i['beats']-1 and i['beats']>=bs//32,name)
++        need(before['t']<=i['fetch']<=r['first_issue']<i['first_ack']<i['last_ack']<i['cq_ack']<=e['irq_cycle']<=after['t'],name)
++        rows.append(dict(block=block,label=label,iops=iops,fetch=i['fetch'],host_ns=p['host_ns'],slept_ns=f['sleep_ns'],target_io=f['t1']-f['t0'],target_extra=f['t2']-f['t1'],issue=r['first_issue']-i['fetch'],slip=r['first_issue']-i['due'],gap=r['min_gap'],shortfall=max(0,gap-r['min_gap']),dma=i['last_ack']-i['first_ack'],notify=e['irq_cycle']-i['cq_ack'],late=e['irq_cycle']-i['cq_ack']-irq,total=e['irq_cycle']-i['fetch']))
++print(len(runs),len(rows))
++for k in ['target_io','target_extra','slip','shortfall','late']:
++    x=[r[k] for r in rows];print(k,min(x),max(x),sum(v!=0 for v in x))
++save(root/'partial_io.csv',rows)
++save(root/'partial_runs.csv',runs)
++summary=[]
++for label in profiles('curve'):
++    group=[r for r in rows if r['label']==label and r['block'] in ('b1','b2')]
++    need(len(group)==64,label)
++    summary.append(dict(label=label,**{k:st.median(r[k] for r in group) for k in ['iops','issue','gap','dma','notify','total','slept_ns']},p95=round(st.quantiles([r['total'] for r in group],n=100,method='inclusive')[94])))
++save(root/'two_block.csv',summary)
+diff --git a/paper/plan.py b/paper/plan.py
+new file mode 100644
+index 0000000..6a12b11
+--- /dev/null
++++ b/paper/plan.py
+@@ -0,0 +1,69 @@
++from pathlib import Path
++import random,sys
++
++def profiles(mode):
++    if mode=='qd':
++        return {f'q{q}_{flow}_s{svc}_h{us}':(svc,0,0,us,0)
++                for q in (1,4,16) for flow,svc,us in (
++                    ('stop',30000,0),('stop',30000,1000),('free',30000,1000),
++                    ('stop',1000000,0))}
++    if mode=='ablate':
++        # 2x2 at each host delay. Only the physical read transaction can pass.
++        return {f'{flow}_{gate}_h{us}':(svc,0,0,us,0)
++                for flow in ['stop','free'] for gate,svc in [('off',0),('on',30000)]
++                for us in [0,100,1000,10000]}
++    if mode!='curve':raise ValueError(mode)
++    p={'base':(30000,2,20,0,0)}
++    for col,label,values in [
++        (0,'svc',[0,1000,3000,10000,100000,300000,1000000]),
++        (1,'gap',[0,4,6,8,16,32,64,128,256,512]),
++        (2,'irq',[0,100,1000,10000,100000]),
++        (3,'host',[100,1000,10000,100000])]:
++        for v in values:
++            args=list(p['base']);args[col]=v;p[f'{label}{v}']=tuple(args)
++    for load in ['rand4','seq8']:
++        for setting in ['base','svc300000','gap256']:
++            p[load+'_'+setting]=p[setting]
++    return p
++
++def matrix(mode):
++    rng=random.Random(132)
++    p=profiles(mode)
++    for block in range(1,4):
++        names=list(p)
++        rng.shuffle(names)
++        for name in names:
++            yield f'b{block}_{name}',p[name]
++
++if __name__=='__main__':
++    d=Path(sys.argv[1])
++    plan=dict(matrix(sys.argv[2]))
++    (d/'mode').write_text(sys.argv[2]+'\n')
++    (d/'pause_cases.inc').write_text(''.join('{"%s", {%d,%d,%d,%d,%d}},\n'%(name,*args) for name,args in plan.items()))
++    s=Path('nvme/remote132/guest.sh').read_text()
++    a=s.index('    for name in base')
++    b=s.index('      before=$(nvme_irq)',a)
++    s=s[:a]+'''    for name in '''+' '.join(plan)+'''; do
++      case "$name" in *_q4_*) q=4;; *_q16_*) q=16;; *) q=1;; esac
++      bs=4096
++      rw=read
++      case "$name" in *rand4*) rw=randread;; *seq8*) bs=8192;; esac
++      size=$((32*bs))
++'''+s[b:]
++    s=s.replace('--rw=read','--rw="$rw" --randrepeat=1').replace('--bs=4096','--bs="$bs"').replace('--size=128k --io_size=128k','--size="$size" --io_size="$size"')
++    # Keep the IRQ sample in the current shell, without fork, awk or command substitution.
++    start=s.index('    nvme_irq()')
++    end=s.index('    i=0',start)
++    s=s[:start]+"""    nvme_irq() {
++      count=0
++      while read -r vector hits rest; do
++        case "$rest" in *nvme*) count=$((count+hits));; esac
++      done </proc/interrupts
++    }
++"""+s[end:]
++    s=s.replace('before=$(nvme_irq)', 'echo "SDP_PRE_IRQ $name"; nvme_irq; before=$count')
++    s=s.replace('after=$(nvme_irq)', 'echo "SDP_FIO_EXIT $name"; nvme_irq; after=$count')
++    s=s.replace('fio --eta=never','fio --disk_util=0 --eta=never')
++    assert '$(nvme_irq)' not in s and 'SDP_FIO_EXIT' in s and '--disk_util=0' in s
++    (d/'pause_guest.sh').write_text(s)
++    print(len(plan),'cases',len(plan)*32,'reads')
+diff --git a/paper/pressure.cc b/paper/pressure.cc
+new file mode 100644
+index 0000000..0751ed8
+--- /dev/null
++++ b/paper/pressure.cc
+@@ -0,0 +1,68 @@
++// Isolated controller regression. Artificial event times, no Linux, FPGA or SSD.
++#include "controller.h"
++#include <cassert>
++using namespace fsnv;
++void exercise(u32 depth,u32 service,u32 ack){
++  Page ctrl{},ns{};
++  put(ns.data(),0,u64(1024));ns[130]=9;
++  Controller c({4,service,0,0},0x12348086,ctrl,ns);
++  u64 t=0,late=0,worst=0,total_slip=0;
++  auto event=[&](u32 k,u64 v){return c.event(k,v,++t);};
++  event(1,0x4e564d450002ULL);
++  c.write(0x60000010,0x50000000,15);
++  c.write(0x60000004,6ULL<<32,240);
++  c.reg_write(36,0x70007);c.reg_write(40,0x80000000);c.reg_write(48,0x80001000);c.reg_write(20,1);
++  auto &q=c.queues[1];
++  q.sq=0x80002000;q.cq=0x80003000;q.enabled=true;q.capacity=q.depth=32;
++  u32 peak=0,requests=0,bytes[32]{};
++  c.read_disk=[&](u64 lba,u8 *p,u32 n){
++    assert(lba<256&&n==4096);++requests;
++    for(unsigned i=0;i<n;i++)p[i]=u8(i^lba);
++  };
++  constexpr unsigned total=16384;
++  for(u32 batch=0;batch<total;batch+=depth){
++    c.reg_write(4104,(q.tail+depth)%32);
++    while(c.commits<batch+depth){
++      auto r=event(9,0);
++      auto op=(r[9]>>28)&7;
++      if(op==1){t=std::max(t,get<u64>(r.data())-1);continue;}
++      if(op==2){
++        u32 offset=r[8]-q.sq;
++        assert(offset<2048);
++        u8 cmd[64]{2};
++        put(cmd,2,u16(offset/64));put(cmd,4,u32(1));
++        put(cmd,24,u64(0x80100ffc+offset/64*8192));put(cmd,32,u64(0x80200000+offset/64*8192));
++        put(cmd,40,u64(offset/64*8));put(cmd,48,u32(7));
++        for(int i=0;i<4;i++)event(15+2*i,get<u64>(cmd,(offset&32)+8*i));
++        peak=std::max(peak,u32(c.reads-c.commits));
++        continue;
++      }
++      assert(op==3);
++      auto len=1u<<(r[9]&7);
++      auto p=(u8*)r.data()+(r[8]&31);
++      auto id=c.job.cid;assert(id<32);auto &count=bytes[id];
++      if(r[8]<0x80100000){
++        assert(len==16 && count==4096 && r[8]==q.cq+16*q.producer);
++        assert(get<u16>(p,14)==q.phase && get<u16>(p,12)==q.producer);
++        count=0;
++      }else{
++        if(!count){assert(t>=c.job.due);late+=t>c.job.due;worst=std::max(worst,t-c.job.due);total_slip+=t-c.job.due;}
++        assert(r[8]==(count?0x80200000+count-4:0x80100ffcu)+id*8192);
++        for(u32 i=0;i<len;i++)assert(p[i]==u8((count+i)^(id*8)));
++        count+=len;
++      }
++      t+=ack-1;event(11,r[8]);
++      if(c.state==Controller::NOTIFY){
++        event(9,0);assert(c.irq());
++        c.reg_write(4108,q.producer);assert(!c.irq());
++      }
++    }
++  }
++  for(auto n:bytes)assert(n==0);
++  assert(peak==depth && c.commits==total && requests==total && c.interrupts==total && c.jobs.empty());
++  printf("%u,%u,%u,%u,%u,%lu,%.2f,%lu,%lu\n",depth,service,ack,peak,total,late,double(total_slip)/total,worst,t);
++}
++int main(){
++  puts("depth,service,ack,peak,verified,late_synthetic,mean_slip,max_slip,elapsed");
++  for(unsigned s:{30000,1000000})for(unsigned d:{1,4,16})for(unsigned a:{1,45})exercise(d,s,a);
++}
+diff --git a/paper/pressure_test b/paper/pressure_test
+new file mode 100644
+index 0000000..5d43db5
+--- /dev/null
++++ b/paper/pressure_test
+@@ -0,0 +1,18 @@
++#!/bin/bash
++set -euo pipefail
++cd "$(dirname "$0")"/..
++python3 paper/firstbeat.py
++g=build/fsnvme16
++d=build/paper/firstbeat
++g++ -std=c++20 -O1 -Wall -Werror -static -DSDP_SUITE132 -DSDP_PAUSE -I"$d" -Ibuild/paper/qd -Ihost -Invme -I"$g" -Ivendor/firesim/sim/midas/src/main/cc "$d/driver.cc" "$g/mmio.cc" build/NanhuSDP/{main,entry}.o build/NanhuSDP/{core,bridges}/*.o -lpthread -lgmp -lrt -o "$d/bar"
++for name in qd firstbeat;do
++ d=build/paper/$name
++ g++ -I"$d" -std=c++20 -O2 -Wall -Werror paper/pressure.cc -o "$d/pressure"
++ timeout 60 "$d/pressure" >"$d/pressure.csv" 2>"$d/pressure.log"
++ cat "$d/pressure.csv"
++done
++d=build/paper/firstbeat
++while read -r hash file;do
++ if [[ $file != bar ]]; then cp "build/paper/qd/$file" "$d/";fi
++done <build/paper/qd/software.sha256
++(cd "$d";sha256sum $(awk '{print $2}' ../qd/software.sha256) >software.sha256; python3 selftest.py)
+diff --git a/paper/qd_report.py b/paper/qd_report.py
+new file mode 100644
+index 0000000..d92c5ef
+--- /dev/null
++++ b/paper/qd_report.py
+@@ -0,0 +1,34 @@
++"""Summarize three distinct completed boots of the same checked QD package."""
++from pathlib import Path
++import sys,csv,statistics as st
++from collections import defaultdict
++roots=[Path(x) for x in sys.argv[1:]]
++if len({p.name for p in roots})!=3 or len(roots)!=3:raise ValueError('three distinct boot IDs required')
++groups=defaultdict(list)
++for p in roots:
++    for f in ('hardware.sha256','software.sha256'):
++        if (p/f).read_bytes()!=(roots[0]/f).read_bytes():raise ValueError('mixed builds')
++    assert (p/'exit').read_text().strip()=='0' and (p/'mode').read_text().strip()=='qd'
++    def read(name):
++        with (p/'recheck'/name).open() as f:return list(csv.DictReader(f))
++    runs=read('runs.csv')
++    transactions=read('paper_io.csv')
++    assert len(runs)==36 and len(transactions)==1152
++    for label in sorted({r['profile'][3:] for r in runs}):
++        cases=[r for r in runs if r['profile'][3:]==label]
++        rows=[r for r in transactions if r['profile'][3:]==label]
++        assert len(cases)==3 and len(rows)==96 and all(x['ok']=='1' for x in rows)
++        groups[label].append((st.median(int(x['iops']) for x in cases),
++            max(int(x['peak_fetch_to_cq']) for x in cases),
++            sum(int(x['issue_slip'])==0 for x in rows),
++            max(int(x['issue_slip']) for x in rows),
++            st.median(int(x['fetch_notify']) for x in rows),
++            st.quantiles([int(x['fetch_notify']) for x in rows],n=100,method='inclusive')[94],
++            st.mean(int(x['issue_slip']) for x in rows)))
++assert len(groups)==12
++w=csv.writer(sys.stdout)
++w.writerow(['profile',*[p.name+'_iops' for p in roots],'peak_a','peak_b','peak_c','on_time_of_288','max_late','median_of_boot_fetch_notify','median_of_boot_p95_notify','mean_slip'])
++for k,v in groups.items():
++    assert len(v)==3
++    rates,peaks,exact,late,lat,p95,means=zip(*v)
++    w.writerow([k,*rates,*peaks,sum(exact),max(late),st.median(lat),st.median(p95),st.mean(means)])
+diff --git a/paper/repeat.py b/paper/repeat.py
+new file mode 100644
+index 0000000..b3fd665
+--- /dev/null
++++ b/paper/repeat.py
+@@ -0,0 +1,22 @@
++"""Compare two successful historical runs sharing a bitstream but different guest scripts."""
++import csv,sys,statistics as st
++from pathlib import Path
++base=Path(__file__).resolve().parents[1]/'build'
++a=base/'fsnvme16/pause132/results/20261220T124524Z-489365'
++b=next((base/'paper/curve/results').glob('20261220T160233Z-595214.*/20261220T160233Z-595214'))
++assert (a/'hardware.sha256').read_text().split()[0]==(b/'hardware.sha256').read_text().split()[0]
++w=csv.writer(sys.stdout)
++w.writerow(['setting','pause_iops','curve_iops','pause_median_cycles','curve_median_cycles','pause_exact','curve_exact'])
++for old,new in [('base','base'),('fast','svc3000'),('slow','svc300000'),('gap64','gap64'),('gap256','gap256'),('host100','host100'),('host1ms','host1000'),('host10ms','host10000')]:
++    res=[]
++    for p,label,raw,table,rate in [(a,old,'pause_io.csv','summary.csv','fio_iops'),(b,new,'paper_io.csv','runs.csv','iops')]:
++        assert (p/'exit').read_text().strip()=='0'
++        def group(file):
++            with (p/file).open() as f:return [r for r in csv.DictReader(f) if r['profile'][3:]==label]
++        g=group(raw);t=group(table)
++        assert len(t)==3 and len(g)==96
++        params={(x['service'],x['gap'],x['irq_delay'],x['latency'],x['qd']) for x in t}
++        params.add(tuple(sorted(set(x['sleep_us'] for x in g))))
++        res.append((st.median(int(x[rate]) for x in t),st.median(int(x['fetch_notify']) for x in g),sum(int(x['issue_slip'])==0 for x in g),params))
++    assert res[0][3]==res[1][3]
++    w.writerow([new,*[x[i] for i in range(3) for x in res]])
+diff --git a/paper/resources.py b/paper/resources.py
+new file mode 100644
+index 0000000..3e10c44
+--- /dev/null
++++ b/paper/resources.py
+@@ -0,0 +1,14 @@
++"""Read post-route reports, including the NM37 shell."""
++from pathlib import Path
++import re, csv, sys
++base=Path(__file__).resolve().parents[1]/'build'
++keys=['CLB LUTs','CLB Registers','Block RAM Tile','URAM','DSPs']
++w=csv.writer(sys.stdout)
++w.writerow(['variant',*keys,'wns_ns','tns_ns','whs_ns','ths_ns'])
++ref=Path.home()/'nexst_nm37_nanhu_scope_20261215/work_farm/fpga/vivado_out/target_nanhu-g_proto_nm37_vu37p/impl_rpt'
++for d in [ref]+[base/'fsnvme16'/name for name in ('nm37_nociv','nm37_nociv_split','nm37_nociv_timing')]+[base/'paper']:
++    util,timing=('post_route_util.rpt','post_route_timing.rpt') if d==ref else ('utilization.rpt','timing.rpt')
++    if d!=ref and not (d/util).exists():continue
++    u=(d/util).read_text()
++    t=(d/timing).read_text().split('WNS(ns)',1)[1].splitlines()[2].split()
++    w.writerow(["nanhu_original_CIV" if d==ref else d.name,*[re.search(r'^\|\s*'+k+r'\s*\|\s*([\d.]+)',u,re.M)[1] for k in keys],*t[:2],*t[4:6]])
+diff --git a/paper/run.sh b/paper/run.sh
+new file mode 100755
+index 0000000..4841947
+--- /dev/null
++++ b/paper/run.sh
+@@ -0,0 +1,27 @@
++#!/bin/bash
++set -euo pipefail
++cd "$(dirname "$(realpath "$0")")"
++root=$PWD
++exec 9>"$HOME/.sdp-nm37-132.lock"
++flock -n 9 || { echo 'NM37 busy';exit 1; }
++sha256sum -c software.sha256 hardware.sha256 --quiet
++/usr/bin/python3 -I control.py inspect
++if [[ ${1:-} == inspect ]];then exit;fi
++[[ ${1:-run} == run ]] || exit 2
++boots=1
++if [[ $(cat mode) == qd ]];then boots=3;fi
++for ((boot=1;boot<=boots;boot++));do
++(
++echo "Boot $boot/$boots"
++out="$root/results/$(date -u +%Y%m%dT%H%M%SZ)-$$"
++mkdir -p "$out"
++cd "$out"
++exec > >(tee run.log) 2>&1
++trap 'rc=$?; echo "$rc" >exit; echo "exit=$rc $out/run.log"' EXIT
++cp "$root"/{hardware.sha256,software.sha256,timing.txt,mode} .
++echo "$out"
++echo "NM37 $(cat mode) / P4510 read only / one Linux boot"
++sudo /usr/bin/python3 -I -u "$root/control.py" 30 2>&1 | tee console.log
++python3 -I "$root/check.py" "$out"
++)
++done
+diff --git a/paper/sim b/paper/sim
+new file mode 100755
+index 0000000..b558fec
+--- /dev/null
++++ b/paper/sim
+@@ -0,0 +1,21 @@
++#!/bin/bash
++set -euo pipefail
++cd "$(dirname "$0")"/..
++d=build/paper/sim
++mkdir -p "$d"
++exec 7>"$d/lock"; flock -n 7
++trap 'echo "$?" >"$d/exit"' EXIT
++echo running >"$d/exit"
++python3 paper/overlay.py "$d" ablate
++cp build/paper/FireSim-generated.sv build/fsnvme16/{FireSim-generated.const.h,FireSim-generated.const.vh,FireSim-generated.defines.vh,AbstractClockGate.v} "$d/"
++make -C "$PWD/vendor/firesim/sim/midas/src/main/cc" -j16 verilator PLATFORM=nm37 DRIVER_NAME=NanhuSDP GEN_DIR="$PWD/$d" GEN_FILE_BASENAME=FireSim-generated DRIVER="$PWD/$d/driver.cc" CXXFLAGS="-DPROTOCOL_TEST -I$PWD/host -I$PWD/nvme -O0" OPT_FAST=-O0 OPT_SLOW=-O0 VERILATOR_FLAGS="-Wno-fatal -Wno-WIDTH -Wno-PINMISSING -Wno-UNOPTFLAT -Wno-TIMESCALEMOD --output-split 28000 -j 12"
++for flow in 0 1;do
++ for wait in 0 128;do
++   dir="$d/f${flow}w${wait}"
++   mkdir -p "$dir"
++   (cd "$dir"; timeout 480 ../VNanhuSDP +loadmem="$OLDPWD/build/fsnvme16/ref/trace.hex" +mm_useHardwareDefaultRuntimeSettings_0 +mm_readLatency_0=30 +mm_writeLatency_0=30 +service=1 +flow=$flow +physical_wait=$wait >run.log 2>&1;grep -E 'NVME_READ|NVME_CQ q=1|PASSED|ARM ' run.log) &
++   ids+=("$!")
++ done
++done
++for pid in "${ids[@]}";do wait "$pid";done
++python3 paper/sim_check.py
+diff --git a/paper/sim_check.py b/paper/sim_check.py
+new file mode 100644
+index 0000000..5a43df4
+--- /dev/null
++++ b/paper/sim_check.py
+@@ -0,0 +1,10 @@
++from pathlib import Path
++import re
++for flow in (0,1):
++    values=[]
++    for wait in (0,128):
++        log=Path(f'build/paper/sim/f{flow}w{wait}/run.log').read_text()
++        assert 'PASSED' in log and 'NVME_DONE reads=1 commits=1 IRQ=3' in log and log.count('ARM t=')==flow
++        values.append(int(re.search('NVME_CQ q=1 .*irq_cycle=(\\d+)',log)[1])-int(re.search('NVME_READ .*fetch=(\\d+)',log)[1]))
++    print('flow',flow,'fetch to notification',values)
++    assert (values[1]>values[0]) if flow else (values[0]==values[1])
+diff --git a/paper/tb.sv b/paper/tb.sv
+new file mode 100644
+index 0000000..9ed4358
+--- /dev/null
++++ b/paper/tb.sv
+@@ -0,0 +1,53 @@
++module tb;
++ bit clk=0,rst=1,ready=1,valid=1,write=0;
++ always #1 clk=!clk;
++ bit [159:0] req;
++ bit [31:0] value;
++ bit [24:0] addr;
++ wire ar,wr,br,rdy,v;
++ wire [319:0] rep;
++ SdpBridgeModule dut(.clock(clk),.reset(rst),.io_ctrl_aw_ready(ar),.io_ctrl_aw_valid(write),
++ .io_ctrl_aw_bits_addr(addr),.io_ctrl_w_ready(wr),.io_ctrl_w_valid(write),.io_ctrl_w_bits_data(value),
++ .io_ctrl_b_ready(1'b1),.io_ctrl_b_valid(br),.io_ctrl_ar_valid(1'b0),.io_ctrl_r_ready(1'b1),
++ .hPort_hBits_request(req),.hPort_hBits_reply(rep),.hPort_toHost_hReady(rdy),
++ .hPort_toHost_hValid(valid),.hPort_fromHost_hReady(ready),.hPort_fromHost_hValid(v));
++ task tick; @(negedge clk); endtask
++ task put(input int offset,input int data);
++   addr=offset;value=data;write=1;
++   @(posedge clk); if(!ar||!wr)$fatal(1,"BAR not ready");tick();write=0;
++   while(!br)tick();tick();
++ endtask
++ task respond(input bit arm);
++   put(44,arm?32'h84000000:32'h80000000);
++   put(4,!dut.seen);
++ endtask
++ int n;
++ initial begin
++  repeat(4)tick();rst=0;put(0,1);
++  for(n=0;n<128;n++)begin
++   req=19;repeat(4)tick();
++   if(!dut.pending||rdy||v)$fatal(1,"PART2 not blocked");
++   ready=0;respond(n[0]);ready=1;@(posedge clk);
++   if(!rdy||!rep[319])$fatal(1,"PART2 lost");
++   tick(); req={64'd99,64'd12345,32'd21};
++   @(posedge clk);
++   if(rdy!=n[0]||rep[319])$fatal(1,"mode");
++   tick();if(n[0])req=0;
++   repeat(50)begin
++     ready=$urandom_range(0,1);tick();
++     if(!dut.pending||dut.event0!=21||dut.event1!=12345||dut.event3!=99||rep[319]||v!=n[0])$fatal(1,"pending");
++   end
++   ready=0;tick();respond(0);ready=1;
++   if(n[0])begin @(posedge clk);if(rep[319])$fatal(1,"unstable stall");tick();end
++   @(posedge clk);if(!rep[319]||!rdy)$fatal(1,"missing reply");
++   tick();req=0;repeat(4)tick();
++   if(dut.outstanding||dut.pending||rep[319]||dut.armed)$fatal(1,"duplicate");
++  end
++  req=19;repeat(3)tick();ready=0;respond(1);ready=1;tick();req=21;tick();req=0;
++  if(!dut.outstanding)$fatal;
++  rst=1;repeat(4)tick();
++  if(dut.outstanding||dut.armed||dut.seen||dut.held_empty)$fatal;
++  $display("PASS 128 alternating SQE token modes, register writes, stalls and reset");$finish;
++ end
++ initial #1000000 $fatal;
++endmodule
+diff --git a/paper/test b/paper/test
+new file mode 100755
+index 0000000..ea85235
+--- /dev/null
++++ b/paper/test
+@@ -0,0 +1,8 @@
++#!/bin/bash
++set -euo pipefail
++cd "$(dirname "$0")"/..
++d=build/paper
++sha256sum -c build/fsnvme16/nm37_nociv_timing/inputs.sha256 --quiet
++python3 paper/generate.py
++verilator --binary --timing -Wno-WIDTH -Wno-PINMISSING --top-module tb --Mdir "$d/obj" -j 6 "$d/bridge.sv" paper/tb.sv >"$d/rtl.log"
++"$d/obj/Vtb"
+diff --git a/paper/test_guest.py b/paper/test_guest.py
+new file mode 100644
+index 0000000..9c4b068
+--- /dev/null
++++ b/paper/test_guest.py
+@@ -0,0 +1,29 @@
++"""Exercise the generated case loop under BusyBox ash without access to a block device."""
++from pathlib import Path
++import subprocess,tempfile
++from plan import matrix
++for mode in ('curve','ablate','qd'):
++    s=Path('build/paper',mode,'pause_guest.sh').read_text()
++    irq=s[s.index('    nvme_irq()'):s.index('    i=0')]
++    loop=s[s.index('    for name in '):s.index('    cat /proc/interrupts',s.index('    for name in '))]
++    with tempfile.TemporaryDirectory() as d:
++        guest='''set -eu
++counter=8
++update() { echo "  2: $counter SiFive PLIC 2 Edge nvme0q0, nvme0q1" >irq; echo "  5: 3045 RISC-V INTC 5 Edge riscv-timer" >>irq; }
++update
++fio() {
++  [ "$1" = --disk_util=0 ] && [ "$3" = --readonly ] || exit 5
++  counter=$((counter+32))
++  update
++}
++'''+irq.replace('/proc/interrupts','irq')+loop
++        out=subprocess.check_output(['busybox','sh','-c',guest],cwd=d,text=True)
++        expected=[]
++        for i,(name,_) in enumerate(matrix(mode)):
++            expected.extend(['SDP_PRE_IRQ '+name,'SDP_CASE_BEGIN '+name,'SDP_FIO_EXIT '+name,f'SDP_NVME_IRQ before={8+i*32} after={40+i*32}','SDP_CASE_END '+name])
++        assert out.splitlines()==expected
++        for fault in ['exit 7','counter=$counter']:
++            bad=guest.replace('counter=$((counter+32))',fault)
++            r=subprocess.run(['busybox','sh','-c',bad],cwd=d,capture_output=True,text=True)
++            assert r.returncode!=0 and 'SDP_CASE_END' not in r.stdout
++        print('PASS BusyBox loop',mode,len(expected)//5,'cases, fio failure, missing IRQ')
+diff --git a/paper/test_parser.py b/paper/test_parser.py
+new file mode 100644
+index 0000000..86ca1e4
+--- /dev/null
++++ b/paper/test_parser.py
+@@ -0,0 +1,66 @@
++"""Exercise complete logs in temporary directories only."""
++import sys,contextlib,io
++from pathlib import Path
++from tempfile import TemporaryDirectory
++mode=sys.argv[1]
++sys.path.insert(0,str(Path('build/paper',mode).resolve()))
++import selftest
++from check import analyze,matrix
++
++def fixture():
++    lines=selftest.fixture(30).split('SDP_CASE_BEGIN')[0].splitlines()
++    n=0
++    for name,(svc,gap,irq,sleep,_) in matrix(mode):
++        def boundary():
++            lines.extend([f'BOUNDARY t={n*2000000} reads={n} commits={n} irq={n}',f'COUNTERS waits={n} memR={n} memW={n}'])
++        lines.extend([f'SDP_CASE_BEGIN {name}',f'CONTROL sleep_us={sleep} defer=0',f'PROFILE {name} service={svc} gap={gap} irq={irq} wait=0'])
++        boundary()
++        depth=16 if '_q16_' in name else 4 if '_q4_' in name else 1
++        lines.append(f'ioengine=io_uring, iodepth={depth}')
++        size=8192 if '_seq8_' in name else 4096
++        for cid in range(32):
++            lba=(31-cid if '_rand4_' in name else cid)*(size//512)
++            t=n*2000000+1
++            due=t+svc
++            flow='_free_' in name
++            if flow:lines.append(f'ARM t={t-1}')
++            post=t+100*flow
++            issue=max(due,post)+5
++            cq=issue+size//32*(gap+40)
++            lines.extend([f'FREEZE fetch={t} cid={cid} lba={lba} submit={t} t0={t} t1={post} t2={post} h0=1 h1=300 h2=400 physical_ns=20000 sleep_ns={sleep*1000}',
++                f'PHYSICAL_READ lba={lba} n={size} host_ns=15000',
++                f'NVME_READ q=1 cid={cid} lba={lba} bytes={size} fetch={t} due={due}',
++                f'RELEASE fetch={t} cid={cid} first_issue={issue} gaps={size//32-1} min_gap={gap}',
++                f'IO cid={cid} status=0 bytes={size} fetch={t} due={due} first_ack={issue+5} last_ack={cq-30} beats={size//32} cq_ack={cq} irq_due={cq+irq}',
++                f'NVME_CQ q=1 cid={cid} status=0 irq_cycle={cq+irq}'])
++            n+=1
++        lines.extend(['err= 0','  read: IOPS=100,','SDP_NVME_IRQ before=5 after=33',f'SDP_CASE_END {name}'])
++        boundary()
++    lines.extend(['SDP_REAL_READ_PASS','SDP_LINUX_PASS',f'NVME_DONE reads={n} commits={n} IRQ={n} stalls32=400 result=0','*** PASSED ***'])
++    return '\n'.join(lines)
++
++with TemporaryDirectory() as tmp,contextlib.redirect_stdout(io.StringIO()):
++    d=Path(tmp)
++    (d/'memory_stats0.csv').write_text('totalReads,totalWrites,brespError,rrespError\n100,200,0,0\n')
++    log=d/'console.log'
++    text=fixture()
++    log.write_text(text)
++    analyze(d,mode)
++    if mode=='qd':
++        import subprocess,shutil
++        roots=[]
++        for i in range(3):
++            root=d/str(i)
++            roots.append(root)
++            (root/'recheck').mkdir(parents=True)
++            for name in ['paper_io.csv','runs.csv']:shutil.copy(d/name,root/'recheck')
++            for k,v in [('mode','qd'),('exit','0'),('hardware.sha256','fixture'),('software.sha256','fixture')]:
++                (root/k).write_text(v)
++        report=subprocess.check_output([sys.executable,'paper/qd_report.py',*roots],text=True)
++        assert len(report.splitlines())==13
++    for key in ['FREEZE ','RELEASE ',' t2=','ARM ' if mode!='curve' else 'min_gap=512']:
++        log.write_text(text.replace(key,' min_gap=1 ' if key=='min_gap=512' else ' invalid ',1))
++        try:analyze(d,mode)
++        except (ValueError,KeyError):continue
++        raise AssertionError(key)
++print('PASS offline',mode,'full matrix + four injected faults')
+diff --git a/paper/test_watchdog.py b/paper/test_watchdog.py
+new file mode 100644
+index 0000000..cf3f622
+--- /dev/null
++++ b/paper/test_watchdog.py
+@@ -0,0 +1,33 @@
++"""Replay case boundaries after the NVMe driver banner activates phase 4."""
++from pathlib import Path
++import re,subprocess,tempfile,sys
++ticks=re.findall(r'^BOUNDARY t=(\d+)',Path(sys.argv[1]).read_text(),re.M)
++assert ticks
++src=Path('build/paper/curve/driver.cc').read_text()
++guard=src[src.index('        if(phase>=4'):src.index('        if(!image.empty() && phase==0')]
++assert src.index('++progress;')<src.index('phase++;')
++test='''#include <string>
++#include <vector>
++#include <cassert>
++using u64=unsigned long;
++struct Device {u64 reads=0,commits=0,interrupts=0,state=0;std::vector<int>jobs;} obj,*dev=&obj;
++unsigned progress=1,observed=0,phase=4,warnings=0,snaps=0;
++u64 last_tick=0;
++bool expired=false;
++std::string line,checkpoint;
++void snapshot(u64){++snaps;}
++int run(u64 t){
++'''+guard+'''
++return 0;}
++int main(){
++u64 times[]={'''+','.join(ticks)+'''};
++for(auto t:times){assert(!run(t));++progress;assert(!run(t));}
++assert(!snaps);
++auto end=last_tick;
++for(int i=1;i<=4;i++)assert(run(end+i*250000000UL)==(i==4?32:0));
++assert(expired&&snaps==4);}
++'''
++with tempfile.TemporaryDirectory() as d:
++ subprocess.run(['g++','-x','c++','-','-o',d+'/guard'],input=test,text=True,check=True)
++ subprocess.run([d+'/guard'],check=True)
++print('PASS',len(ticks),'logged boundaries, four snapshots, exit 32')
+diff --git a/paper_case/README.md b/paper_case/README.md
+new file mode 100644
+index 0000000..3817fd0
+--- /dev/null
++++ b/paper_case/README.md
+@@ -0,0 +1,32 @@
++# 补充实验　真实后端切换与 Linux io_uring 完成回收
++
++在 server48 的 tmux 中执行。先确认 132 的 NM37 和两块测试 SSD 空闲。脚本会在 132 重新下载多在途 DMA 比特流，分别提示 master15 和 132 的 sudo 密码。
++
++```bash
++cd /home/yanjiarun/nexst_kunminghu_scope/sdp_level2
++bash paper_case/start
++```
++
++仅检查部署和设备可运行 `bash paper_case/start inspect`。若需重新生成，运行 `bash paper_case/pack && bash paper_case/deploy`。需要本机已有 build/timed_dma/kit 的硬件产物、Linux 镜像、FireSim 构建依赖。部署使用 132 上独立链接 ~/sdp_nm37_w16/paper_case_master15。只在 132 运行的备用命令为 `cd ~/sdp_nm37_w16/paper_case_master15 && bash master15`，需自行回收到 server48。
++
++## 固定与变化
++
++- 固定香山 Linux、原生 NVMe、io_uring direct、4 KiB 顺序读、QD16、提交批量上限 16、最大完成回收 16、DMA 窗口 16、单拍、最小 W 间隔 1、IRQ 延迟 20、FASED 30/30。冻结真盘等待。驱动和 Identify 保持本地。c1 允许一次只收一个，也允许收更多；c16 请求至少回收 16，实际批量须查记录。
++- 132 本地与 master15 真盘 × 最小完成回收数 1/16 × 服务时间 10000/100000。每次启动 3 个打乱区组，每组 8 条件。3 次启动共 72 组，每组 128 笔，测量共 9216 笔。每组循环读 4 遍 [512,640) KiB。原版启动、管理及 0 起始的 128 KiB 预检走本地，单独计数。
++- 复用 location 的主机代理。master15 专用导出器只允许读取 ext4 分区之前的指定页，检查盘身份、分区和占用。对照两盘预读摘要，每笔与各自读取页比对。两盘内容可能不同，不能作为同一快照。中断后远端等待下一次连接的超时为 300 秒。不要并行运行其他板测。
++- 本实验只改变 fio 的完成回收条件。使用 AXI、SQ、CQ 和 IRQ 跟踪判断 Linux 路径行为。全组 fio IOPS 和平均延迟不能解释为去掉首批后的值。每组去掉最初 16 笔，统计余下 112 笔的批量、排队和驻留。若某次门铃跨越第 16 笔，仅保留其后部分。驻留用 SQ 尾门铃至 CQ 头门铃的目标周期差。并非用户态 syscall 延迟。
++
++## 结果和验收
++
++在 server48 的 build/paper_case/results/batch.*/launch.log 查看进度。每次运行结束后自动校验三次启动的原始日志，比较板端和本地生成结果。每个启动的 policy.csv 按组列出门铃、时序和应用指标。batch 目录下的 by_boot.csv 和 summary.csv 报告每次启动的配对差及范围，binding_contrasts.csv 同时给出两种后端的策略差、差中差与相同策略的后端差。策略差为 c16 减 c1，后端差为远端减本地。
++
++先看 refill_multi、refill_multi_ios 和 refill_max，确认首批后实际出现多请求门铃，再看 refill_residence95、refill_queue95、irq_total 和 iops。系统校验通过不代表策略一定产生预期变化。脚本不以策略胜负为通过条件。
++
++如仅回收中断，在 sdp_level2 执行如下操作，将三个 ID 换成 132 本次启动路径里的时间戳和进程号，保持原顺序。
++
++```bash
++mkdir -p build/paper_case/results
++batch=$(mktemp -d build/paper_case/results/batch.XXXXXXXX)
++for id in ID1 ID2 ID3; do CASE_LIST="$batch/paths" bash paper_case/collect "$id" || break; done
++python3 paper_case/summary.py "$batch"
++```
+diff --git a/paper_case/collect b/paper_case/collect
+new file mode 100755
+index 0000000..7af6dc0
+--- /dev/null
++++ b/paper_case/collect
+@@ -0,0 +1,21 @@
++#!/bin/bash
++set -euo pipefail
++cd "$(dirname "$0")"/..
++ssh132=(ssh -o BatchMode=yes -o IdentitiesOnly=yes -i "${SDP_KEY:-$HOME/.ssh/id_rsa_132}" -p 2222 yanjiarun@10.128.157.132)
++name=${1:?pass the run ID printed in the results path}
++[[ $name =~ ^[0-9]{8}T[0-9]{6}Z-[0-9]+$ ]] || exit 2
++kit=build/paper_case/kit
++mkdir -p build/paper_case/results
++d=$(mktemp -d "build/paper_case/results/$name.XXXXXXXX")
++echo "$d"
++"${ssh132[@]}" "cd sdp_nm37_w16/paper_case_master15/results/$name && tar czf - ." | tar xzf - -C "$d"
++[[ $(cat "$d/exit") == 0 ]]
++cmp "$d/software.sha256" "$kit/software.sha256"
++cmp "$d/hardware.sha256" "$kit/hardware.sha256"
++mkdir "$d/recheck"
++cp "$d"/{console.log,memory_stats0.csv} "$d/recheck/"
++topology=$(awk '/^LOCATION /{print $2}' "$d/console.log")
++python3 -I "$kit/report.py" "$d/recheck" "$topology"
++for f in runs timed_io policy;do cmp "$d/$f.csv" "$d/recheck/$f.csv";done
++echo "PASS replicated $d/policy.csv"
++echo "$d" >>"${CASE_LIST:-/dev/null}"
+diff --git a/paper_case/deploy b/paper_case/deploy
+new file mode 100755
+index 0000000..e5a5ba0
+--- /dev/null
++++ b/paper_case/deploy
+@@ -0,0 +1,15 @@
++#!/bin/bash
++set -euo pipefail
++cd "$(dirname "$0")"/..
++mode=paper_case
++d=build/paper_case/kit
++exec 8>"$d.lock";flock -n 8
++remote=(ssh -i "$HOME/.ssh/id_rsa_132" -o BatchMode=yes -o IdentitiesOnly=yes -p 2222 -o ConnectTimeout=15 yanjiarun@10.128.157.132)
++tag=${mode}-$(date -u +%Y%m%dT%H%M%SZ)-$$
++cd "$d"
++sha256sum -c software.sha256 hardware.sha256 --quiet
++python3 -c 'import control;control.bit_check(control.HERE/"system.bit")'
++mapfile -t names < <(awk '{print $2}' software.sha256 hardware.sha256)
++"${remote[@]}" "test \$(hostname) = debian-qdma-dev && cd sdp_nm37_w16 && mkdir $tag"
++tar czf - "${names[@]}" software.sha256 hardware.sha256 | "${remote[@]}" "cd sdp_nm37_w16/$tag && tar xzf -"
++"${remote[@]}" "set -e; cd sdp_nm37_w16/$tag; sha256sum -c software.sha256 hardware.sha256 --quiet; python3 -I control.py inspect; python3 selftest.py; cd ..; ln -s $tag $tag.link; mv -Tf $tag.link paper_case_master15; echo STAGED $tag"
+diff --git a/paper_case/overlay.py b/paper_case/overlay.py
+new file mode 100644
+index 0000000..c5599a2
+--- /dev/null
++++ b/paper_case/overlay.py
+@@ -0,0 +1,28 @@
++"""Only modify the private kit. Apply the existing read-only location bridge."""
++import runpy,sys
++from pathlib import Path
++d=Path(sys.argv[1])
++# The location generator also expects its own plan template. Keep the timed
++# plan and replace the temporary location plan after applying the common edits.
++plan=(d/'plan.py').read_text()
++(d/'plan.py').write_text(Path('paper/plan.py').read_text())
++edit=runpy.run_path('location/overlay.py')['edit']
++plan=plan[:plan.index('    # q, batch')]+'''    return {f'q16_a16_{path}_c{c}_s{s}':(s,0,20,0,0,16,1,1)
++            for path in ('local','peer') for c in (1,16) for s in (10000,100000)}
++
++'''+plan[plan.index('def matrix'):]
++(d/'plan.py').write_text(plan)
++edit('plan.py','    (d/\'pause_guest.sh\').write_text(s)', '''    s=s.replace('      echo "SDP_BATCH', '      case "$name" in *_c16_*) c=16;; *) c=1;; esac\\n      echo "SDP_REAP $c"\\n      echo "SDP_BATCH')
++    s=s.replace('--io_size="$size"', '--offset=524288 --io_size=524288 --iodepth_batch_complete_min="$c" --iodepth_batch_complete_max=16')
++    (d/'pause_guest.sh').write_text(s)''')
++edit('plan.py','len(plan)*32','len(plan)*128')
++edit('verify132.py','        need(sorted((p', '        count=32 if fixture else 128\n        need(sorted((p')
++edit('verify132.py','[((0 if fixture else 1024)+i*(bs//512),bs) for i in range(32)]',
++     'sorted([((0 if fixture else 1024)+i*(bs//512),bs) for i in range(32)]*(count//32))')
++edit('verify132.py','len(notifications)==32','len(notifications)==count')
++edit('verify132.py','finish[k]-begin[k]==32','finish[k]-begin[k]==count')
++edit('check.py','len(stamps)==32','len(stamps)==128')
++edit('check.py','len(group)==32','len(group)==128')
++edit('export.py','try:accept(server,disk)','try:\n            for _ in range(3):accept(server,disk)')
++edit('run.sh','if [[ $(cat mode) == timed ]];then boots=3;fi','boots=3')
++edit('run.sh','echo "$out"','echo "$out"\necho "$boot" > boot_index')
+diff --git a/paper_case/pack b/paper_case/pack
+new file mode 100755
+index 0000000..3553a1f
+--- /dev/null
++++ b/paper_case/pack
+@@ -0,0 +1,29 @@
++#!/bin/bash
++set -euo pipefail
++cd "$(dirname "$0")"/..
++mode=timed
++d=build/paper_case/kit
++mkdir -p "$d"
++exec 8>"$d.lock"; flock -n 8
++g=build/fsnvme16
++sha256sum -c linux/images.sha256 "$g/nm37_nociv_timing/inputs.sha256" --quiet
++cp timed_dma/{controller.h,driver.cc,writer.h,suite.h,instrument.h} "$d/"
++cp nvme/remote132/{control.py,program.tcl,selftest.py} nm37/pci.py timed_dma/{device.py,plan.py,check.py,run.sh,verify132.py} "$d"
++cp location/{master15,transport.py,export.py} paper_case/report.py "$d/"
++cp build/timed_dma/kit/{hardware.sha256,system.bit,timing.txt} "$d/"
++(cd "$d"; sha256sum -c hardware.sha256 --quiet)
++python3 paper_case/overlay.py "$d"
++python3 "$d/plan.py" "$d" "$mode"
++TARGET_HZ=50000000 python3 linux/tools/image.py fsnvme "$d" --pause132
++python3 - "$d" <<'PY'
++from pathlib import Path
++import subprocess,sys
++d=Path(sys.argv[1])
++data=(d/'linux.bin').read_bytes()
++guest=(d/'pause_guest.sh').read_bytes()
++assert guest in data and b'--readonly' in guest
++subprocess.run(['busybox','sh','-n'],input=b'case x in\n'+guest+b'\nesac\n',check=True)
++PY
++g++ -std=c++20 -O1 -Wall -Werror -static -DSDP_SUITE132 -DSDP_PAUSE -I"$d" -Ihost -Invme -I"$g" -Ivendor/firesim/sim/midas/src/main/cc "$d/driver.cc" "$g/mmio.cc" build/NanhuSDP/{main,entry}.o build/NanhuSDP/{core,bridges}/*.o -lpthread -lgmp -lrt -o "$d/bar"
++(cd "$d"; bash -n run.sh; python3 selftest.py; sha256sum bar linux.hex mode target_hz control.py program.tcl verify132.py selftest.py pci.py device.py plan.py check.py run.sh master15 export.py transport.py report.py >software.sha256)
++python3 paper_case/test.py
+diff --git a/paper_case/report.py b/paper_case/report.py
+new file mode 100644
+index 0000000..34fd97c
+--- /dev/null
++++ b/paper_case/report.py
+@@ -0,0 +1,62 @@
++"""Run the existing timed-DMA checks and link the physical route to each command."""
++import csv,re,sys
++from pathlib import Path
++from statistics import median,quantiles
++sys.path.insert(0,str(Path(__file__).resolve().parent))
++from check import analyze,matrix,need,records,save
++
++def report(root,mode):
++    text=(root/'console.log').read_text(errors='replace').replace('\r','')
++    locations=re.findall(r'^LOCATION (\w+)'+r' ([0-9a-f]{64})'*5+'$',text,re.M)
++    need(mode=='remote' and len(locations)==1,'expected one remote session')
++    kind,a,b,c,d,local_hash=locations[0]
++    need(kind==mode and a!=b and c!=d and b=='4a5451442455a6b3732e9517b5ed8561d4a833960ccbd608ebdd1b0d0514305e','wrong peer or disk')
++    windows=re.findall(r'^WINDOW start=1024 blocks=256 same=([01]) ([0-9a-f]{64})$',text,re.M)
++    need(len(windows)==1 and (windows[0][1]==local_hash)==bool(int(windows[0][0])),'snapshot tags')
++    plan=dict(matrix('timed'))
++    need(re.findall(r'^SDP_REAP (\d+)$',text,re.M)==[x.split('_')[4][1:] for x in plan],'completion policy')
++    need(len(records(text,'BIND '))==len(plan)*128,'route count')
++    analyze(root)
++    def load(name):
++        with (root/name).open() as f:return list(csv.DictReader(f))
++    data=load('timed_io.csv')
++    result=[]
++    seq=0
++    for r in load('runs.csv'):
++        name=r['profile']
++        block,_,_,path,policy,svc=name.split('_')
++        part=text.split('SDP_CASE_BEGIN '+name+'\n')[1].split('SDP_CASE_END '+name+'\n')[0]
++        group=[x for x in data if x['profile']==name]
++        bind=records(part,'BIND ')
++        freeze=records(part,'FREEZE ')
++        need(len(bind)==len(freeze)==len(group)==128,name+' count')
++        for x,y,f in zip(group,bind,freeze):
++            seq+=1
++            need(y==dict(seq=seq,route=2 if path=='peer' else 1,**{k:int(x[k]) for k in ('lba','cid','fetch')}),name+' binding')
++            need(int(x['beats'])==128 and int(x['bursts'])==128,name+' unexpected transfer')
++            x['wall_ns']=f['physical_ns']
++        # Discard 16 requests by position, even if they span several doorbells.
++        left=16
++        rest=[]
++        for db in records(part,'SQ_TAIL '):
++            skip=min(left,db['n'])
++            left-=skip
++            if db['n']>skip:rest.append(db['n']-skip)
++        need(sum(rest)==112,name+' refill count')
++        tail=group[16:]
++        def arr(k):return [int(x[k]) for x in tail]
++        result.append(dict(block=block,path=path,minimum=int(policy[1:]),service=int(svc[1:]),
++            same_content=int(windows[0][0]),iops=int(r['iops']),fio_lat_us=float(r['lat_us']),
++            sq_total=int(r['sq_writes']),irq_total=int(r['guest_irqs']),refill_doorbells=len(rest),
++            refill_multi=sum(n>1 for n in rest),refill_multi_ios=sum(n for n in rest if n>1),
++            refill_max=max(rest),refill_wall_us=median(arr('wall_ns'))/1000,
++            refill_queue=median(arr('queue')),refill_queue95=quantiles(arr('queue'),n=100,method='inclusive')[94],
++            refill_residence=median(arr('residence')),refill_residence95=quantiles(arr('residence'),n=100,method='inclusive')[94],
++            refill_median_peak=median(arr('peak')),refill_payload=median(arr('payload'))))
++    save(root/'policy.csv',result)
++    print('PASS physical path, DMA, policy markers and ordering',seq,'reads')
++    if not int(windows[0][0]):print('Different snapshots. Report per-backend results separately.')
++    for policy in (1,16):
++        print('completion minimum',policy,'median refill multi-request doorbells',
++              median(x['refill_multi'] for x in result if x['minimum']==policy))
++if __name__=='__main__':report(Path(sys.argv[1]),sys.argv[2])
+diff --git a/paper_case/start b/paper_case/start
+new file mode 100755
+index 0000000..ce79974
+--- /dev/null
++++ b/paper_case/start
+@@ -0,0 +1,18 @@
++#!/bin/bash
++set -euo pipefail
++cd "$(dirname "$0")"/..
++target=(ssh -o BatchMode=yes -o IdentitiesOnly=yes -o ServerAliveInterval=15 -i "${SDP_KEY:-$HOME/.ssh/id_rsa_132}" -p 2222 yanjiarun@10.128.157.132)
++if [[ ${1:-} == inspect ]];then
++ "${target[@]}" 'cd sdp_nm37_w16/paper_case_master15 && bash run.sh inspect && bash master15 inspect'
++ exit
++fi
++mkdir -p build/paper_case/results
++batch=$(mktemp -d build/paper_case/results/batch.XXXXXXXX)
++echo "Batch $batch"
++export CASE_LIST=$batch/paths
++rc=0
++"${target[@]}" -tt 'cd sdp_nm37_w16/paper_case_master15 && bash master15' | tee "$batch/launch.log" || rc=$?
++mapfile -t ids < <(tr -d '\r' < "$batch/launch.log" | sed -nE 's|^exit=0 .*/results/([0-9]+T[0-9]+Z-[0-9]+)/run.log$|\1|p')
++for id in "${ids[@]}";do bash paper_case/collect "$id";done
++[[ $rc == 0 && ${#ids[@]} == 3 ]] || { echo "Incomplete batch $batch";exit 1; }
++python3 paper_case/summary.py "$batch"
+diff --git a/paper_case/summary.py b/paper_case/summary.py
+new file mode 100644
+index 0000000..4122860
+--- /dev/null
++++ b/paper_case/summary.py
+@@ -0,0 +1,50 @@
++"""Paired contrasts per boot. Never require an improvement for functional PASS."""
++from pathlib import Path
++import csv,sys
++from statistics import median
++
++def summarize(batch):
++    roots=[Path(p) for p in (batch/'paths').read_text().splitlines()]
++    if len(roots)!=3 or len(set(p.name.split('.')[0] for p in roots))!=3:raise ValueError('need three independent boot records')
++    out=[]
++    contrasts=[]
++    for boot,root in enumerate(roots,1):
++        if int((root/'boot_index').read_text())!=boot or int((root/'exit').read_text())!=0:raise ValueError('wrong boot order or failure')
++        for f in ['hardware.sha256','software.sha256']:
++            if (root/f).read_bytes()!=(roots[0]/f).read_bytes():raise ValueError('mixed builds')
++        with (root/'recheck/policy.csv').open() as f:rows=list(csv.DictReader(f))
++        table={(x['block'],x['path'],int(x['service']),int(x['minimum'])):x for x in rows}
++        if len(table)!=len(rows) or len(table)!=24:raise ValueError('missing or duplicate cases')
++        for path in ('local','peer'):
++            for s in (10000,100000):
++                for metric in list(rows[0])[5:]:
++                    def col(c):return [float(table['b'+str(b),path,s,c][metric]) for b in (1,2,3)]
++                    a,b=col(1),col(16)
++                    out.append(dict(boot=boot,path=path,service=s,metric=metric,c1=median(a),c16=median(b),
++                                    paired_delta=median(y-x for x,y in zip(a,b))))
++        for metric in list(rows[0])[5:]:
++            for s in (10000,100000):
++                def delta(path):
++                    return [float(table['b'+str(b),path,s,16][metric])-float(table['b'+str(b),path,s,1][metric]) for b in (1,2,3)]
++                local,peer=delta('local'),delta('peer')
++                contrasts.append(dict(boot=boot,metric=metric,service=s,
++                    local_policy=median(local),peer_policy=median(peer),
++                    policy_difference=median(y-x for x,y in zip(local,peer)),
++                    peer_minus_local_c1=median(float(table['b'+str(b),'peer',s,1][metric])-float(table['b'+str(b),'local',s,1][metric]) for b in (1,2,3)),
++                    peer_minus_local_c16=median(float(table['b'+str(b),'peer',s,16][metric])-float(table['b'+str(b),'local',s,16][metric]) for b in (1,2,3))))
++    def write(name,data):
++        with (batch/name).open('w') as f:
++            w=csv.DictWriter(f,fieldnames=data[0]);w.writeheader();w.writerows(data)
++    write('by_boot.csv',out)
++    write('binding_contrasts.csv',contrasts)
++    summary=[]
++    for path,s,k in sorted({(x['path'],x['service'],x['metric']) for x in out}):
++        g=[x for x in out if (x['path'],x['service'],x['metric'])==(path,s,k)]
++        vals=[x['paired_delta'] for x in g]
++        row=dict(path=path,service=s,metric=k,c1=median(x['c1'] for x in g),c16=median(x['c16'] for x in g),
++            delta=median(vals),minimum_delta=min(vals),maximum_delta=max(vals))
++        summary.append(row)
++        if k in ('iops','refill_multi','refill_residence95'):print(row)
++    write('summary.csv',summary)
++    print(batch/'summary.csv')
++if __name__=='__main__':summarize(Path(sys.argv[1]))
+diff --git a/paper_case/test.py b/paper_case/test.py
+new file mode 100644
+index 0000000..b060c9a
+--- /dev/null
++++ b/paper_case/test.py
+@@ -0,0 +1,66 @@
++import sys,contextlib,io,tempfile
++from pathlib import Path
++sys.path.insert(0,str(Path('build/paper_case/kit').resolve()))
++import selftest
++from report import report,matrix
++from summary import summarize
++def fixture():
++    lines=selftest.fixture(30).split('SDP_CASE_BEGIN')[0].splitlines()
++    lines+=['SDP_NOMERGES 2','SDP_REGION '+'e'*64,'HOST_REGION '+'e'*64]
++    lines+=['LOCATION remote '+' '.join(['a'*64,'4a5451442455a6b3732e9517b5ed8561d4a833960ccbd608ebdd1b0d0514305e','c'*64,'d'*64,'e'*64]),'WINDOW start=1024 blocks=256 same=0 '+'f'*64]
++    n=0
++    for name,(svc,gap,irq,sleep,_,win,b,p) in matrix('timed'):
++        q,batch=[int(x[1:]) for x in name.split('_')[1:3]]
++        def boundary():
++            lines.extend([f'BOUNDARY t={n*2000000} reads={n} commits={n} irq={n}',f'COUNTERS waits={n} memR={n} memW={n}'])
++        lines.extend([f'SDP_CASE_BEGIN {name}',f'CONTROL sleep_us={sleep} defer=0',f'PROFILE {name} service={svc} gap={gap} irq={irq} wait=0'])
++        boundary()
++        lines.append('SDP_REAP '+name.split('_')[4][1:])
++        lines.append(f'SDP_BATCH {batch}')
++        lines.append(f'ioengine=io_uring, iodepth={q}')
++        for cid in range(128):
++            lba=1024+cid%32*8
++            t=n*2000000+5
++            due=t+svc
++            last=due+20+p*127
++            cq=last+120
++            if cid%batch==0:lines.append(f'SQ_TAIL t={t-1} n={batch} slot={(cid+batch)%64} depth=64')
++            lines.append(f"BIND seq={n+1} route={2 if '_peer_' in name else 1} fetch={t} cid={cid} lba={lba}")
++            lines.extend([f'FREEZE fetch={t} cid={cid} lba={lba} submit={t} t0={t} t1={t} t2={t} h0=1 h1=300 h2=400 physical_ns=20000 sleep_ns={sleep*1000}',
++                f'PHYSICAL_READ lba={lba} n=4096 host_ns=15000',
++                f'NVME_READ q=1 cid={cid} lba={lba} bytes=4096 fetch={t} due={due}',
++                f'WRITER fetch={t} cid={cid} dispatch={due} first_aw={due+10} first_w={due+20} last_w={last} first_b={due+70} last_b={last+60} beats=128 bursts={128//b} peak={win} min_period={p} window={win} burst={b} period={p}',
++                f'IO cid={cid} status=0 bytes=4096 fetch={t} due={due} first_ack={due+70} last_ack={last+60} beats=128 cq_ack={cq} irq_due={cq+irq}',
++                f'NVME_CQ q=1 cid={cid} status=0 irq_cycle={cq+irq}',
++                f'CQ_HEAD t={cq+irq+5} n=1 slot={(cid+1)%64} depth=64'])
++            n+=1
++        lines.extend(['err= 0','  read: IOPS=100,','  cpu  : usr=11.1%, sys=12.2%, ctx=3,',' slat (usec): avg=2',' clat (msec): avg=3',' lat (usec): avg=3002','SDP_NVME_IRQ before=5 after=33',f'SDP_CASE_END {name}'])
++        boundary()
++    lines.extend(['SDP_REAL_READ_PASS','SDP_LINUX_PASS',f'NVME_DONE reads={n} commits={n} IRQ={n} stalls32=400 result=0','*** PASSED ***'])
++    return '\n'.join(lines)
++with tempfile.TemporaryDirectory() as tmp,contextlib.redirect_stdout(io.StringIO()):
++    d=Path(tmp)
++    (d/'memory_stats0.csv').write_text('totalReads,totalWrites,brespError,rrespError\n100,200,0,0\n')
++    log=d/'console.log'
++    text=fixture()
++    log.write_text(text)
++    report(d,'remote')
++    import shutil
++    roots=[]
++    for i in range(1,4):
++        r=d/str(i)
++        roots.append(str(r))
++        (r/'recheck').mkdir(parents=True)
++        shutil.copy(d/'policy.csv',r/'recheck')
++        for k,v in [('boot_index',str(i)),('exit','0'),('hardware.sha256','fixture'),('software.sha256','fixture')]:
++            (r/k).write_text(v)
++    (d/'paths').write_text('\n'.join(roots))
++    summarize(d)
++    assert (d/'summary.csv').stat().st_size>500
++    for key,bad in [('route=2','route=1'),('SDP_REAP 16','SDP_REAP 1'),('peak=16 ','peak=17 '),('min_period=1 ','min_period=0 '),('SDP_REGION e','SDP_REGION f'),('WRITER ','missing '),('t1=5 ','t1=6 '),('SQ_TAIL ','BAD ')]:
++        assert key in text
++        log.write_text(text.replace(key,bad,1))
++        try:report(d,'remote')
++        except ValueError:continue
++        raise AssertionError(key)
++print('PASS full synthetic policy log, aggregate and eight injected faults')
+diff --git a/paper_full/README.md b/paper_full/README.md
+new file mode 100644
+index 0000000..78c341a
+--- /dev/null
++++ b/paper_full/README.md
+@@ -0,0 +1,52 @@
++# 同一版 FPGA 上的论文联合实验
++
++在 server48 上的 tmux 窗口执行下面的命令。新入口已包含原定的 Linux 回收策略实验，旧入口保留。
++
++```bash
++cd /home/yanjiarun/nexst_kunminghu_scope/sdp_level2
++bash paper_full/start
++```
++
++按提示依次输入 10.30.19.15 和 132 的 sudo 密码，凭据过期时根据提示再次认证。需要保持 SSH 连通，离开终端可用 Ctrl+B 后按 D。脚本重编程 132 上的 NM37，共三次独立 Linux 启动，各次启动内连续执行所有实验。运行前请确保板卡和两块盘空闲。只使用现有多在途 DMA 比特流，原工程、已有结果及原定的单独案例包不变。
++
++## 复现范围
++
++每次启动的三个区组各自以固定种子打乱 92 个条件。三次启动共 828 组，33,408 笔测量读取。每个条件每区组 32 笔，只有回收策略案例为 128 笔。测量外探测和数据预检不计入这个数量。
++
++| 实验 | 条件数 | 三次启动测量读取 | 目的 |
++|---|---:|---:|---|
++| 时间解耦与位置替换 | 42 | 12,096 | 本地、远端、同盘经 server48 往返 × 冻结或放行 × 0、5k、10k、20k、30k、50k、100k 周期 |
++| 多在途 DMA 及原有提交批量对照 | 27 | 7,776 | 复用前一轮的 27 个参数组合，覆盖 QD、提交批量、窗口、Burst、节拍、长服务时间和额外等待 |
++| 通知延迟 | 5 | 1,440 | 比较 CQ 写应答至控制器通知的偏移，设定为 0、100、1k、10k、100k |
++| 物理等待对照 | 4 | 1,152 | 本地人为增加 10 ms，交叉切换是否停 DUT 和 0 或 30k 服务周期 |
++| 负载变化 | 6 | 1,728 | 本地 4 KiB 随机读和 8 KiB 顺序读，分别设置基线、300k 服务时间或 256 周期节拍 |
++| Linux 完成回收策略 | 8 | 9,216 | 本地与 master15 × 最小回收 1/16 × 服务时间 10k/100k，固定 QD16 和提交批量 16，去除首批后另分析 112 笔 |
++
++固定 FASED 读写延迟 30、最大在途各 16。除专门放行的条件外，真盘读取期间冻结目标时间。两块 P4510 的测量窗口统一为 [512,640) KiB。只读代理校验每次返回的数据。远端只导出 4 KiB 对齐页，不触及从 1 MiB 开始的 ext4 分区。8 KiB 仅用于本地，逐笔对照相邻两个预检页。段长不同会复用同一测量区间，8 KiB 顺序读遍历两遍，回收策略实验遍历四遍。真双盘内容可能不同，单独报告摘要。同盘往返使用与本地直读相同的物理句柄和内容。
++
++所有配置共用同一镜像。测量时固定本地 Identify 和管理路径，只切换读数据来源。未包含原平台板载直连、写入、超过 8 KiB 的请求、旧远端 RDMA 路径或异构外设的性能重测。新硬件的节拍约束在相邻 W 握手之间，旧硬件的 gap 从 B 应答开始，不能直接合并为同一条曲线。
++
++## 日志、统计与论文取数
++
++启动时打印 batch 目录，位于 build/paper_full/results。launch.log 保留控制台，paths 保留三次运行目录。板端完整日志在 132 的 ~/sdp_nm37_w16/paper_full_master15/results。程序对原始记录重新解析，并核对远端及本地 CSV。
++
++- performance_summary.csv 提供每个条件合计读数及晚于服务下限的笔数。其余指标先取区组内统计值，再取每次启动三个区组的中位数，最后给出跨启动中位数及范围。performance_boots.csv 保留每次启动值。dispatch95 表示组内 P95 的汇总，不能标注为全部请求的混合 P95。
++- paired.csv 按相同启动、相同区组对照路径、停钟、窗口等因素，每项是 test 减 reference。跨启动的重复固定同一顺序。不要把 33,408 笔当成相互独立的样本。
++- 每次运行的 timed_io.csv 包含绝对时间，performance.csv 的 dispatch、first_w 用相对取完 SQE 的时间。late 是 dispatch 超出服务设定的计数，服务下限为 0 时留空。并发组的等待可能来自真实竞争。wall_us 只统计取数窗口，额外注入的 sleep 单独计算。通知时刻和驱动处理时刻分开解释。
++- summary.csv、by_boot.csv、binding_contrasts.csv 保留原定案例的分析口径，见[回收策略实验](../paper_case/README.md)。首先检查首批之后是否确有多请求门铃，再讨论策略差异。
++
++## 自检和恢复
++
++`bash paper_full/start inspect` 运行部署和设备预检。`bash paper_full/start probe` 用合成数据检查三条路径的切换，不访问真盘和板卡。需要重新构建时在 sdp_level2 下运行 `bash paper_full/pack && bash paper_full/deploy`，依赖已经准备好的多在途硬件镜像和工程工具链。
++
++若板测已完成而回收中断，可以重建统计。用实际运行 ID 替换下列三个占位符，必须同一批次且按顺序。
++
++```bash
++set -e
++mkdir -p build/paper_full/results
++batch=$(mktemp -d build/paper_full/results/batch.XXXXXXXX)
++for id in ID1 ID2 ID3; do CASE_LIST="$batch/paths" bash paper_full/collect "$id"; done
++python3 paper_case/summary.py "$batch"
++python3 paper_full/summary.py "$batch"
++python3 paper_full/contrasts.py "$batch"
++```
+diff --git a/paper_full/collect b/paper_full/collect
+new file mode 100755
+index 0000000..a9a9ed3
+--- /dev/null
++++ b/paper_full/collect
+@@ -0,0 +1,21 @@
++#!/bin/bash
++set -euo pipefail
++cd "$(dirname "$0")"/..
++ssh132=(ssh -o BatchMode=yes -o IdentitiesOnly=yes -i "${SDP_KEY:-$HOME/.ssh/id_rsa_132}" -p 2222 yanjiarun@10.128.157.132)
++name=${1:?pass the run ID printed in the results path}
++[[ $name =~ ^[0-9]{8}T[0-9]{6}Z-[0-9]+$ ]] || exit 2
++kit=build/paper_full/kit
++mkdir -p build/paper_full/results
++d=$(mktemp -d "build/paper_full/results/$name.XXXXXXXX")
++echo "$d"
++"${ssh132[@]}" "cd sdp_nm37_w16/paper_full_master15/results/$name && tar czf - ." | tar xzf - -C "$d"
++[[ $(cat "$d/exit") == 0 ]]
++cmp "$d/software.sha256" "$kit/software.sha256"
++cmp "$d/hardware.sha256" "$kit/hardware.sha256"
++mkdir "$d/recheck"
++cp "$d"/{console.log,memory_stats0.csv} "$d/recheck/"
++topology=remote
++python3 -I "$kit/report.py" "$d/recheck" "$topology"
++for f in runs timed_io policy performance;do cmp "$d/$f.csv" "$d/recheck/$f.csv";done
++echo "PASS replicated $d/policy.csv"
++echo "$d" >>"${CASE_LIST:-/dev/null}"
+diff --git a/paper_full/contrasts.py b/paper_full/contrasts.py
+new file mode 100644
+index 0000000..cb96f7e
+--- /dev/null
++++ b/paper_full/contrasts.py
+@@ -0,0 +1,37 @@
++"""Within-block comparisons on the new hardware only."""
++import csv,sys
++from statistics import median
++from pathlib import Path
++sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'timed_dma'))
++from compare import contrasts
++
++def pairs():
++    yield from contrasts()
++    for t in (0,5000,10000,20000,30000,50000,100000):
++        for path in ('local','peer','relay'):
++            yield 'freeze',f'q1_a1_{path}_stop_s{t}',f'q1_a1_{path}_free_s{t}'
++        for mode in ('free','stop'):
++            for path in ('peer','relay'):
++                yield 'binding',f'q1_a1_{path}_{mode}_s{t}',f'q1_a1_local_{mode}_s{t}'
++    for mode in ('free','stop'):
++        for t in (0,30000):
++            yield 'perturbation',f'q1_a1_wait_{mode}_s{t}',f'q1_a1_local_{mode}_s{t}'
++    for t in (100,1000,10000,100000):
++        yield 'notification',f'q1_a1_irq_i{t}','q1_a1_irq_i0'
++
++def compare(batch):
++    tables=[]
++    for p in (batch/'paths').read_text().splitlines():
++        with (Path(p)/'recheck/performance.csv').open() as f:
++            tables.append({x['profile']:x for x in csv.DictReader(f)})
++    if len(tables)!=3:raise ValueError('incomplete batch')
++    with (batch/'paired.csv').open('w') as f:
++        w=csv.writer(f)
++        w.writerow(['factor','test','reference','metric','boot1','boot2','boot3','median_delta'])
++        for factor,test,ref in pairs():
++            for metric in ('wall_us','progress','dispatch','first_w','median_payload','median_irq_offset',
++                           'median_residence','queue95','first_batch_queue','sq_writes','guest_irqs','iops'):
++                values=[median(float(data[f'b{b}_{test}'][metric])-float(data[f'b{b}_{ref}'][metric])
++                               for b in (1,2,3)) for data in tables]
++                w.writerow([factor,test,ref,metric,*values,median(values)])
++if __name__=='__main__':compare(Path(sys.argv[1]))
+diff --git a/paper_full/deploy b/paper_full/deploy
+new file mode 100755
+index 0000000..b8a5640
+--- /dev/null
++++ b/paper_full/deploy
+@@ -0,0 +1,15 @@
++#!/bin/bash
++set -euo pipefail
++cd "$(dirname "$0")"/..
++mode=paper_full
++d=build/paper_full/kit
++exec 8>"$d.lock";flock -n 8
++remote=(ssh -i "$HOME/.ssh/id_rsa_132" -o BatchMode=yes -o IdentitiesOnly=yes -p 2222 -o ConnectTimeout=15 yanjiarun@10.128.157.132)
++tag=${mode}-$(date -u +%Y%m%dT%H%M%SZ)-$$
++cd "$d"
++sha256sum -c software.sha256 hardware.sha256 --quiet
++python3 -c 'import control;control.bit_check(control.HERE/"system.bit")'
++mapfile -t names < <(awk '{print $2}' software.sha256 hardware.sha256)
++"${remote[@]}" "test \$(hostname) = debian-qdma-dev && cd sdp_nm37_w16 && mkdir $tag"
++tar czf - "${names[@]}" software.sha256 hardware.sha256 | "${remote[@]}" "cd sdp_nm37_w16/$tag && tar xzf -"
++"${remote[@]}" "set -e; cd sdp_nm37_w16/$tag; sha256sum -c software.sha256 hardware.sha256 --quiet; python3 -I control.py inspect; python3 selftest.py; cd ..; ln -s $tag $tag.link; mv -Tf $tag.link paper_full_master15; echo STAGED $tag"
+diff --git a/paper_full/extra.py b/paper_full/extra.py
+new file mode 100644
+index 0000000..06e3b03
+--- /dev/null
++++ b/paper_full/extra.py
+@@ -0,0 +1,23 @@
++def profiles(mode):
++    # Keep the original timed names for direct within-boot comparisons.
++    configs=dma_profiles(mode)
++    configs.update(policies(mode))
++    for path in ('local','peer','relay'):
++        for state in ('stop','free'):
++            for service in (0,5000,10000,20000,30000,50000,100000):
++                configs[f'q1_a1_{path}_{state}_s{service}']=(service,0,0,0,0,16,1,1)
++    for delay in (0,100,1000,10000,100000):
++        configs[f'q1_a1_irq_i{delay}']=(30000,0,delay,0,0,16,1,1)
++    for state in ('stop','free'):
++        for service in (0,30000):
++            configs[f'q1_a1_wait_{state}_s{service}']=(service,0,0,10000,0,16,1,1)
++    for pattern in ('rand4','seq8'):
++        for service,period in ((30000,1),(300000,1),(30000,256)):
++            configs[f'q1_a1_{pattern}_s{service}_p{period}']=(service,0,20,0,0,16,1,period)
++    return configs
++
++def count(name):
++    return 128 if '_c16_' in name or '_c1_' in name else 32
++
++def route(name):
++    return 3 if '_relay_' in name else 2 if '_peer_' in name else 1
+diff --git a/paper_full/overlay.py b/paper_full/overlay.py
+new file mode 100644
+index 0000000..8b1bebd
+--- /dev/null
++++ b/paper_full/overlay.py
+@@ -0,0 +1,48 @@
++"""Build the combined guest and host from the existing two-host timed kit."""
++import runpy,sys
++from pathlib import Path
++d=Path(sys.argv[1])
++edit=runpy.run_path('paper_case/overlay.py')['edit']
++edit('plan.py','def profiles(mode):','def policies(mode):')
++s=Path('timed_dma/plan.py').read_text()
++dma=s[s.index('def profiles'):s.index('def matrix')].replace('def profiles','def dma_profiles')
++extra=Path('paper_full/extra.py').read_text()
++edit('plan.py','def matrix(mode):',dma+extra+'\ndef matrix(mode):')
++edit('plan.py','--offset=524288 --io_size=524288 --iodepth_batch_complete_min="$c" --iodepth_batch_complete_max=16',
++     '--offset=524288 --io_size="$total" $reap')
++edit('plan.py','case "$name" in *_c16_*) c=16;; *) c=1;; esac',
++     '''case "$name" in *_c16_*) c=16;; *_c1_*) c=1;; *) c=0;; esac; total=131072; reap=""; if [ "$c" -gt 0 ];then total=524288; reap="--iodepth_batch_complete_min=$c --iodepth_batch_complete_max=16"; fi''')
++edit('plan.py','len(plan)*128','sum(count(name) for name in plan)')
++edit('suite.h','route=name.find("_peer_")!=std::string::npos ? 2 : 1;',
++     'route=name.find("_relay_")!=std::string::npos ? 3 : (name.find("_peer_")!=std::string::npos ? 2 : 1);')
++edit('verify132.py','count=32 if fixture else 128','count=32 if fixture else __import__("plan").count(name)')
++edit('check.py','from plan import matrix','from plan import matrix,count')
++edit('check.py','def doorbells(part,kind):','def doorbells(part,kind,name):')
++for k in ['SQ_TAIL','CQ_HEAD']:edit('check.py',"doorbells(part,'"+k+"')","doorbells(part,'"+k+"',name)")
++edit('check.py','len(stamps)==128','len(stamps)==count(name)')
++edit('check.py','len(group)==128','len(group)==count(name)')
++edit('check.py',"f['t0']==f['t1']==f['t2']","(f['t0']<f['t1']<=f['t2'] if '_free_' in name else f['t0']==f['t1']==f['t2'])")
++edit('check.py',"        submit,sqs,sqb=","""        need(len(records(part,'ARM '))==(count(name) if '_free_' in name else 0),name+' arm mismatch')
++        submit,sqs,sqb=""")
++edit('control.py','with transport.session(disk,*sys.argv[2:4]) as (link,pages):','with transport.dual(disk,*sys.argv[2:5]) as (link,pages):')
++edit('transport.py','def serve(sock,disk,link,pages):','''@contextmanager
++def dual(disk,mode,path,relay):
++    check(mode=='remote','remote required')
++    with session(disk,mode,path) as (peer,pages), session(disk,'relay',relay) as (loop,other):
++        check(pages[1]==other[1]==other[2],'changed local pages')
++        yield {2:peer,3:loop},{1:pages[1],2:pages[2],3:other[2]}
++
++def serve(sock,disk,link,pages):''')
++edit('transport.py','route in (0,1,2)','route in (0,1,2,3)')
++edit('transport.py','fetch(link,lba) if route==2','fetch(link[route],lba) if route in (2,3)')
++edit('run.sh','[[ $# == 2 && ( $1 == relay || $1 == remote ) && -S $2 ]]','[[ $# == 3 && $1 == remote && -S $2 && -S $3 ]]')
++edit('run.sh','30 "$1" "$2"','30 "$1" "$2" "$3"')
++edit('master15','bash run.sh remote "$tmp/link"','bash run.sh remote "$tmp/link" "$1"')
++# Local 8 KiB reads span two prechecked pages. Remote exports remain 4 KiB.
++edit('plan.py','size=$((32*bs))','size=131072')
++edit('plan.py','total=131072; reap=', 'total=$((32*bs)); reap=')
++edit('verify132.py','list(range(0,256,8))','list(range(1024,1280,8))')
++edit('verify132.py','i*(bs//512),bs) for i in range(32)]*(count//32)', '(i*(bs//512))%256,bs) for i in range(count)]')
++edit('transport.py',"if route:check(lba in LBAS and n==4096,'outside measurement window')","""if route:
++            check(lba in LBAS and (n==4096 or (route==1 and n==8192 and lba%16==0 and lba+8 in LBAS)),'outside measurement window')""")
++edit('transport.py','check(data==pages[route][lba],','check(data==b"".join(pages[route][j] for j in range(lba,lba+n//512,8)),')
+diff --git a/paper_full/pack b/paper_full/pack
+new file mode 100755
+index 0000000..482c579
+--- /dev/null
++++ b/paper_full/pack
+@@ -0,0 +1,30 @@
++#!/bin/bash
++set -euo pipefail
++cd "$(dirname "$0")"/..
++mode=timed
++d=build/paper_full/kit
++mkdir -p "$d"
++exec 8>"$d.lock"; flock -n 8
++g=build/fsnvme16
++sha256sum -c linux/images.sha256 "$g/nm37_nociv_timing/inputs.sha256" --quiet
++cp timed_dma/{controller.h,driver.cc,writer.h,suite.h,instrument.h} "$d/"
++cp nvme/remote132/{control.py,program.tcl,selftest.py} nm37/pci.py timed_dma/{device.py,plan.py,check.py,run.sh,verify132.py} "$d"
++cp location/{master15,transport.py,export.py} paper_full/report.py "$d/"
++cp build/timed_dma/kit/{hardware.sha256,system.bit,timing.txt} "$d/"
++(cd "$d"; sha256sum -c hardware.sha256 --quiet)
++python3 paper_full/overlay.py "$d"
++python3 "$d/plan.py" "$d" "$mode"
++TARGET_HZ=50000000 python3 linux/tools/image.py fsnvme "$d" --pause132
++python3 - "$d" <<'PY'
++from pathlib import Path
++import subprocess,sys
++d=Path(sys.argv[1])
++data=(d/'linux.bin').read_bytes()
++guest=(d/'pause_guest.sh').read_bytes()
++assert guest in data and b'--readonly' in guest
++subprocess.run(['busybox','sh','-n'],input=b'case x in\n'+guest+b'\nesac\n',check=True)
++PY
++g++ -std=c++20 -O1 -Wall -Werror -static -DSDP_SUITE132 -DSDP_PAUSE -I"$d" -Ihost -Invme -I"$g" -Ivendor/firesim/sim/midas/src/main/cc "$d/driver.cc" "$g/mmio.cc" build/NanhuSDP/{main,entry}.o build/NanhuSDP/{core,bridges}/*.o -lpthread -lgmp -lrt -o "$d/bar"
++(cd "$d"; bash -n run.sh; python3 selftest.py; sha256sum bar linux.hex mode target_hz control.py program.tcl verify132.py selftest.py pci.py device.py plan.py check.py run.sh master15 export.py transport.py report.py >software.sha256)
++python3 paper_full/verify_guest.py
++python3 paper_full/test.py
+diff --git a/paper_full/probe132 b/paper_full/probe132
+new file mode 100644
+index 0000000..e1a6a74
+--- /dev/null
++++ b/paper_full/probe132
+@@ -0,0 +1,63 @@
++#!/bin/bash
++set -euo pipefail
++cd ~/sdp_nm37_w16/paper_full_master15
++peer=(ssh -i "$HOME/.ssh/id_rsa_132" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes yanjiarun@10.30.19.15)
++r=$("${peer[@]}" 'mktemp -d /tmp/sdp15.XXXXXXXX')
++tmp=$(mktemp -d /tmp/sdp15.XXXXXXXX)
++trap '"${peer[@]}" -S "$tmp/ctl" -O exit || true; rm -f "$tmp/link"; rmdir "$tmp"; "${peer[@]}" "rm -f $r/{link,test.py,device.py,transport.py}; rmdir $r"' EXIT
++tar cf - device.py transport.py | "${peer[@]}" "cd $r && tar xf -"
++"${peer[@]}" "cat >$r/test.py" <<'PY'
++import socket,os
++from transport import accept
++class D:
++    bs=512
++    blocks=1280
++    ctrl=ns=b''
++    def read(self,lba,n):return bytes([lba%256])*n
++s=socket.socket(socket.AF_UNIX)
++s.bind('link')
++s.listen(1)
++s.settimeout(30)
++if not os.fork():
++    os.setsid()
++    with open(os.devnull,'r+b',buffering=0) as null:
++        for fd in (0,1,2):os.dup2(null.fileno(),fd)
++    for i in range(3):accept(s,D())
++PY
++"${peer[@]}" -tt "cd $r && python3 -B test.py" </dev/null
++"${peer[@]}" -M -S "$tmp/ctl" -fNT -L "$tmp/link:$r/link"
++python3 -B - "$tmp/link" "$1" <<'PY'
++import sys,socket,transport,threading,struct
++from transport import LBAS,exact
++class D:
++    bs=512
++    blocks=1280
++    ctrl=ns=b' '*64
++    ids=b''
++    def read(self,lba,n):return bytes(n)
++def listen():
++    s=socket.socket(socket.AF_UNIX)
++    s.settimeout(10)
++    s.bind(sys.argv[2]+'/src')
++    s.listen(1)
++    return s,sys.argv[2]+'/src'
++transport.listen=listen
++for i in range(3):
++    disk=D()
++    with transport.dual(disk,'remote',sys.argv[1],sys.argv[2]+'/link') as (links,pages):
++        a,b=socket.socketpair()
++        with a,b:
++            a.settimeout(10)
++            proc=threading.Thread(target=transport.serve,args=(b,disk,links,pages),daemon=True)
++            proc.start()
++            assert exact(a,128)==disk.ctrl+disk.ns
++            for seq in range(1,97):
++                lba=LBAS[seq%32];route=seq%3+1
++                a.sendall(struct.pack('<QII',lba,4096,route))
++                ns,path,num=struct.unpack('<QII',exact(a,16))
++                assert (path,num)==(route,seq) and exact(a,4096)==pages[route][lba]
++            a.shutdown(socket.SHUT_WR)
++            proc.join(2)
++            assert not proc.is_alive()
++print('PASS 3 sessions x 96 test packets, no SSD or FPGA access')
++PY
+diff --git a/paper_full/report.py b/paper_full/report.py
+new file mode 100644
+index 0000000..7c18ebd
+--- /dev/null
++++ b/paper_full/report.py
+@@ -0,0 +1,81 @@
++"""Run the existing timed-DMA checks and link the physical route to each command."""
++import csv,re,sys
++from pathlib import Path
++from statistics import median,quantiles
++sys.path.insert(0,str(Path(__file__).resolve().parent))
++from plan import count,route
++from check import analyze,matrix,need,records,save
++
++def report(root,mode):
++    text=(root/'console.log').read_text(errors='replace').replace('\r','')
++    locations=re.findall(r'^LOCATION (\w+)'+r' ([0-9a-f]{64})'*5+'$',text,re.M)
++    need(mode=='remote' and len(locations)==2,'expected one remote session')
++    kind,a,b,c,d,local_hash=locations[0]
++    need(kind==mode and a!=b and c!=d and b=='4a5451442455a6b3732e9517b5ed8561d4a833960ccbd608ebdd1b0d0514305e','wrong peer or disk')
++    need(locations[1]==('relay',a,a,c,c,local_hash),'wrong relay origin')
++    windows=re.findall(r'^WINDOW start=1024 blocks=256 same=([01]) ([0-9a-f]{64})$',text,re.M)
++    need(len(windows)==2 and windows[1]==('1',local_hash) and (windows[0][1]==local_hash)==bool(int(windows[0][0])),'snapshot tags')
++    plan=dict(matrix('timed'))
++    need(re.findall(r'^SDP_REAP (\d+)$',text,re.M)==[x.split('_')[4][1:] if count(x)==128 else '0' for x in plan],'completion policy')
++    need(len(records(text,'BIND '))==sum(count(x) for x in plan),'route count')
++    analyze(root)
++    def load(name):
++        with (root/name).open() as f:return list(csv.DictReader(f))
++    data=load('timed_io.csv')
++    result=[]
++    perf=[]
++    seq=0
++    for r in load('runs.csv'):
++        name=r['profile']
++        n=count(name)
++        part=text.split('SDP_CASE_BEGIN '+name+'\n')[1].split('SDP_CASE_END '+name+'\n')[0]
++        group=[x for x in data if x['profile']==name]
++        bind=records(part,'BIND ')
++        freeze=records(part,'FREEZE ')
++        need(len(bind)==len(freeze)==len(group)==n,name+' count')
++        for x,y,f in zip(group,bind,freeze):
++            seq+=1
++            need(y==dict(seq=seq,route=route(name),**{k:int(x[k]) for k in ('lba','cid','fetch')}),name+' binding')
++            need(int(x['beats'])==int(x['bytes'])//32 and int(x['bursts'])==int(x['beats'])//int(r['burst']),name+' unexpected transfer')
++            x['wall_ns']=f['physical_ns']
++        def values(k):return [int(x[k]) for x in group]
++        dispatch=[int(x['dispatch'])-int(x['fetch']) for x in group]
++        first_w=[int(x['first_w'])-int(x['fetch']) for x in group]
++        svc=int(r['service'])
++        flow='free' if '_free_' in name else 'stop'
++        family='policy' if n==128 else 'wait' if '_wait_' in name else 'service' if '_free_' in name or '_stop_' in name else 'irq' if '_irq_' in name else 'workload' if '_seq8_' in name or '_rand4_' in name else 'dma'
++        perf.append(dict(**r,family=family,path={1:'local',2:'remote',3:'relay'}[route(name)],flow=flow,
++            wall_us=median(values('wall_ns'))/1000,progress=median(values('target_progress')),
++            dispatch=median(dispatch),dispatch95=quantiles(dispatch,n=100,method='inclusive')[94],
++            first_w=median(first_w),late=sum(t>svc for t in dispatch) if svc else '',
++            max_slip=max(dispatch)-svc if svc else '',min_period=min(values('min_period')),
++            queue95=quantiles(values('queue'),n=100,method='inclusive')[94],
++            first_batch_queue=median(values('queue')[:int(r['batch'])])))
++        if n!=128:continue
++        block,_,_,path,policy,svc=name.split('_')
++        # Discard 16 requests by position, even if they span several doorbells.
++        left=16
++        rest=[]
++        for db in records(part,'SQ_TAIL '):
++            skip=min(left,db['n'])
++            left-=skip
++            if db['n']>skip:rest.append(db['n']-skip)
++        need(sum(rest)==112,name+' refill count')
++        tail=group[16:]
++        def arr(k):return [int(x[k]) for x in tail]
++        result.append(dict(block=block,path=path,minimum=int(policy[1:]),service=int(svc[1:]),
++            same_content=int(windows[0][0]),iops=int(r['iops']),fio_lat_us=float(r['lat_us']),
++            sq_total=int(r['sq_writes']),irq_total=int(r['guest_irqs']),refill_doorbells=len(rest),
++            refill_multi=sum(n>1 for n in rest),refill_multi_ios=sum(n for n in rest if n>1),
++            refill_max=max(rest),refill_wall_us=median(arr('wall_ns'))/1000,
++            refill_queue=median(arr('queue')),refill_queue95=quantiles(arr('queue'),n=100,method='inclusive')[94],
++            refill_residence=median(arr('residence')),refill_residence95=quantiles(arr('residence'),n=100,method='inclusive')[94],
++            refill_median_peak=median(arr('peak')),refill_payload=median(arr('payload'))))
++    save(root/'performance.csv',perf)
++    save(root/'policy.csv',result)
++    print('PASS physical path, DMA, policy markers and ordering',seq,'reads')
++    if not int(windows[0][0]):print('Different snapshots. Report per-backend results separately.')
++    for policy in (1,16):
++        print('completion minimum',policy,'median refill multi-request doorbells',
++              median(x['refill_multi'] for x in result if x['minimum']==policy))
++if __name__=='__main__':report(Path(sys.argv[1]),sys.argv[2])
+diff --git a/paper_full/start b/paper_full/start
+new file mode 100755
+index 0000000..93f7c8b
+--- /dev/null
++++ b/paper_full/start
+@@ -0,0 +1,31 @@
++#!/bin/bash
++set -euo pipefail
++case ${1:-run} in run|inspect|probe) ;; *) echo "Usage: bash paper_full/start [run|inspect|probe]";exit 2;; esac
++cd "$(dirname "$0")"/..
++target=(ssh -o ExitOnForwardFailure=yes -o BatchMode=yes -o IdentitiesOnly=yes -o ServerAliveInterval=15 -i "${SDP_KEY:-$HOME/.ssh/id_rsa_132}" -p 2222 yanjiarun@10.128.157.132)
++if [[ ${1:-} == inspect ]];then
++ "${target[@]}" 'cd sdp_nm37_w16/paper_full_master15 && bash run.sh inspect && bash master15 inspect'
++ exit
++fi
++if [[ ${1:-} != probe ]];then
++mkdir -p build/paper_full/results
++batch=$(mktemp -d build/paper_full/results/batch.XXXXXXXX)
++echo "Batch $batch"
++export CASE_LIST=$batch/paths
++fi
++r=$("${target[@]}" 'mktemp -d /tmp/sdp-full.XXXXXXXX')
++[[ $r =~ ^/tmp/sdp-full\.[[:alnum:]]{8}$ ]]
++l=$(mktemp -d /tmp/sdp-full.XXXXXXXX)
++trap 'rm -f "$l/link"; rmdir "$l"; "${target[@]}" "rm -f $r/link; rmdir $r" || true' EXIT
++if [[ ${1:-} == probe ]];then
++  "${target[@]}" -R "$r/link:$l/link" -L "$l/link:$r/src" "cat >$r/probe; bash $r/probe $r; rc=\$?; rm -f $r/probe $r/src; exit \$rc" <paper_full/probe132
++  exit
++fi
++rc=0
++"${target[@]}" -tt -R "$r/link:$l/link" -L "$l/link:/run/sdp-location-1010.sock" "cd sdp_nm37_w16/paper_full_master15 && bash master15 $r/link" | tee "$batch/launch.log" || rc=$?
++mapfile -t ids < <(tr -d '\r' < "$batch/launch.log" | sed -nE 's|^exit=0 .*/results/([0-9]+T[0-9]+Z-[0-9]+)/run.log$|\1|p')
++for id in "${ids[@]}";do bash paper_full/collect "$id";done
++[[ $rc == 0 && ${#ids[@]} == 3 ]] || { echo "Incomplete batch $batch";exit 1; }
++python3 paper_case/summary.py "$batch"
++python3 paper_full/summary.py "$batch"
++python3 paper_full/contrasts.py "$batch"
+diff --git a/paper_full/summary.py b/paper_full/summary.py
+new file mode 100644
+index 0000000..c4a5ebf
+--- /dev/null
++++ b/paper_full/summary.py
+@@ -0,0 +1,46 @@
++"""Preserve stage-specific metrics and calculate across-boot ranges."""
++from pathlib import Path
++from statistics import median
++from collections import defaultdict
++import csv,sys
++
++def save(path,data):
++    with path.open('w') as f:
++        w=csv.DictWriter(f,fieldnames=data[0])
++        w.writeheader()
++        w.writerows(data)
++
++def summarize(batch):
++    out=[]
++    paths=(batch/'paths').read_text().splitlines()
++    if len(set(paths))!=3 or len(paths)!=3:raise ValueError('expected three boots')
++    for i,path in enumerate(paths,1):
++        with (Path(path)/'recheck/performance.csv').open() as f:rows=list(csv.DictReader(f))
++        groups=defaultdict(list)
++        for r in rows:groups[r['profile'].split('_',1)[1]].append(r)
++        if len(groups)!=92 or len(rows)!=276:raise ValueError('incomplete experiment')
++        for name,g in sorted(groups.items()):
++            if {x['profile'].split('_')[0] for x in g}!={'b1','b2','b3'}:raise ValueError('block mismatch')
++            result=dict(boot=i,profile=name,**{k:g[0][k] for k in ['family','path','flow','qd','batch','service','window','burst','period','irq_delay','sleep_us']})
++            result['n']=sum(int(x['reads']) for x in g)
++            result['late']=sum(int(x['late']) for x in g) if g[0]['late'] else ''
++            for key in ('wall_us','progress','dispatch','dispatch95','first_w','median_payload','median_irq_offset','median_residence','queue95','first_batch_queue','peak_axi','sq_writes','guest_irqs','iops'):
++                result[key]=median(float(x[key]) for x in g)
++            out.append(result)
++    save(batch/'performance_boots.csv',out)
++    totals=[]
++    for name in sorted(groups):
++        g=[x for x in out if x['profile']==name]
++        item={k:v for k,v in g[0].items() if k not in ('boot','n','late')}
++        cols=list(item)[list(item).index('wall_us'):]
++        for k in cols:
++            v=[x[k] for x in g]
++            item[k]=median(v)
++            item[k+'_min']=min(v)
++            item[k+'_max']=max(v)
++        item['n']=sum(x['n'] for x in g)
++        item['late']=sum(x['late'] for x in g) if g[0]['late']!='' else ''
++        totals.append(item)
++    save(batch/'performance_summary.csv',totals)
++    print('PASS',sum(x['n'] for x in totals),'reads',batch/'performance_summary.csv')
++if __name__=='__main__':summarize(Path(sys.argv[1]))
+diff --git a/paper_full/test.py b/paper_full/test.py
+new file mode 100644
+index 0000000..66f68fd
+--- /dev/null
++++ b/paper_full/test.py
+@@ -0,0 +1,75 @@
++import sys,contextlib,io,tempfile
++from pathlib import Path
++sys.path.insert(0,str(Path('build/paper_full/kit').resolve()))
++import selftest
++from report import report,matrix,count,route
++import runpy
++summarize=runpy.run_path("paper_case/summary.py")["summarize"]
++def fixture():
++    lines=selftest.fixture(30).split('SDP_CASE_BEGIN')[0].splitlines()
++    lines+=['SDP_NOMERGES 2','SDP_REGION '+'e'*64,'HOST_REGION '+'e'*64]
++    lines+=['LOCATION remote '+' '.join(['a'*64,'4a5451442455a6b3732e9517b5ed8561d4a833960ccbd608ebdd1b0d0514305e','c'*64,'d'*64,'e'*64]),'WINDOW start=1024 blocks=256 same=0 '+'f'*64]
++    lines+=['WINDOW start=1024 blocks=256 same=1 '+'e'*64,'LOCATION relay '+' '.join(v*64 for v in 'aacce')]
++    n=0
++    for name,(svc,gap,irq,sleep,_,win,b,p) in matrix('timed'):
++        q,batch=[int(x[1:]) for x in name.split('_')[1:3]]
++        def boundary():
++            lines.extend([f'BOUNDARY t={n*2000000} reads={n} commits={n} irq={n}',f'COUNTERS waits={n} memR={n} memW={n}'])
++        lines.extend([f'SDP_CASE_BEGIN {name}',f'CONTROL sleep_us={sleep} defer=0',f'PROFILE {name} service={svc} gap={gap} irq={irq} wait=0'])
++        boundary()
++        lines.append('SDP_REAP '+(name.split('_')[4][1:] if count(name)==128 else '0'))
++        lines.append(f'SDP_BATCH {batch}')
++        lines.append(f'ioengine=io_uring, iodepth={q}')
++        for cid in range(count(name)):
++            size=8192 if '_seq8_' in name else 4096
++            lba=1024+((31-cid if '_rand4_' in name else cid)*(size//512))%256
++            t=n*2000000+5
++            due=t+svc
++            last=due+20+p*(size//32-1)
++            cq=last+120
++            if cid%batch==0:lines.append(f'SQ_TAIL t={t-1} n={batch} slot={(cid+batch)%64} depth=64')
++            lines.append(f"BIND seq={n+1} route={route(name)} fetch={t} cid={cid} lba={lba}")
++            if '_free_' in name:lines.append(f'ARM t={t-1}')
++            u=t+int('_free_' in name)
++            lines.extend([f'FREEZE fetch={t} cid={cid} lba={lba} submit={t} t0={t} t1={u} t2={u} h0=1 h1=300 h2=400 physical_ns=20000 sleep_ns={sleep*1000}',
++                f'PHYSICAL_READ lba={lba} n={size} host_ns=15000',
++                f'NVME_READ q=1 cid={cid} lba={lba} bytes={size} fetch={t} due={due}',
++                f'WRITER fetch={t} cid={cid} dispatch={due} first_aw={due+10} first_w={due+20} last_w={last} first_b={due+70} last_b={last+60} beats={size//32} bursts={size//32//b} peak={win} min_period={p} window={win} burst={b} period={p}',
++                f'IO cid={cid} status=0 bytes={size} fetch={t} due={due} first_ack={due+70} last_ack={last+60} beats={size//32} cq_ack={cq} irq_due={cq+irq}',
++                f'NVME_CQ q=1 cid={cid} status=0 irq_cycle={cq+irq}',
++                f'CQ_HEAD t={cq+irq+5} n=1 slot={(cid+1)%64} depth=64'])
++            n+=1
++        lines.extend(['err= 0','  read: IOPS=100,','  cpu  : usr=11.1%, sys=12.2%, ctx=3,',' slat (usec): avg=2',' clat (msec): avg=3',' lat (usec): avg=3002','SDP_NVME_IRQ before=5 after=33',f'SDP_CASE_END {name}'])
++        boundary()
++    lines.extend(['SDP_REAL_READ_PASS','SDP_LINUX_PASS',f'NVME_DONE reads={n} commits={n} IRQ={n} stalls32=400 result=0','*** PASSED ***'])
++    return '\n'.join(lines)
++with tempfile.TemporaryDirectory() as tmp,contextlib.redirect_stdout(io.StringIO()):
++    d=Path(tmp)
++    (d/'memory_stats0.csv').write_text('totalReads,totalWrites,brespError,rrespError\n100,200,0,0\n')
++    log=d/'console.log'
++    text=fixture()
++    log.write_text(text)
++    report(d,'remote')
++    import shutil
++    roots=[]
++    for i in range(1,4):
++        r=d/str(i)
++        roots.append(str(r))
++        (r/'recheck').mkdir(parents=True)
++        for file in ['policy.csv','performance.csv']:shutil.copy(d/file,r/'recheck')
++        for k,v in [('boot_index',str(i)),('exit','0'),('hardware.sha256','fixture'),('software.sha256','fixture')]:
++            (r/k).write_text(v)
++    (d/'paths').write_text('\n'.join(roots))
++    summarize(d)
++    runpy.run_path('paper_full/summary.py')['summarize'](d)
++    assert len((d/'performance_summary.csv').read_text().splitlines())==93
++    runpy.run_path("paper_full/contrasts.py")["compare"](d)
++    assert (d/"paired.csv").stat().st_size>10000
++    assert (d/'summary.csv').stat().st_size>500
++    for key,bad in [('route=2','route=1'),('route=3','route=1'),('ARM ','BAD '),('SDP_REAP 16','SDP_REAP 1'),('peak=16 ','peak=17 '),('min_period=1 ','min_period=0 '),('SDP_REGION e','SDP_REGION f'),('WRITER ','missing '),('h0=1 ','h0=500 '),('SQ_TAIL ','BAD ')]:
++        assert key in text
++        log.write_text(text.replace(key,bad,1))
++        try:report(d,'remote')
++        except ValueError:continue
++        raise AssertionError(key)
++print('PASS full synthetic policy log, aggregate and ten injected faults')
+diff --git a/paper_full/verify_guest.py b/paper_full/verify_guest.py
+new file mode 100644
+index 0000000..694269e
+--- /dev/null
++++ b/paper_full/verify_guest.py
+@@ -0,0 +1,38 @@
++"""Check all emitted BusyBox fio arguments, without running any I/O."""
++import csv,subprocess,sys
++from pathlib import Path
++kit=Path('build/paper_full/kit').resolve()
++sys.path.insert(0,str(kit))
++from plan import matrix,route,count
++s=(kit/'pause_guest.sh').read_text()
++s=s[s.index('    for name in '):s.index('    done\n    cat /proc/interrupts')]
++# BusyBox executes the real guest loop. The calls to fio and IRQ sampling
++# below are local stand-ins for checking argument formation only.
++script="""set -eu
++count=0
++nvme_irq() { count=$((count+1)); }
++fio() { echo "ARGS $name $*"; }
++"""+s+'    done\n'
++text=subprocess.check_output(['busybox','sh','-c',script],text=True)
++calls=[l.split()[1:] for l in text.splitlines() if l.startswith('ARGS ')]
++plan=dict(matrix('timed'))
++assert list(plan)==[call[0] for call in calls]
++rows=[]
++for name,*args in calls:
++    opts=dict(a[2:].split('=',1) for a in args if '=' in a)
++    assert '--readonly' in args and opts['filename']=='/dev/nvme0n1' and opts['direct']=='1'
++    assert opts['rw']==('randread' if '_rand4_' in name else 'read')
++    assert int(opts['bs'])==(8192 if '_seq8_' in name else 4096)
++    assert int(opts['size'])==131072 and int(opts['offset'])==524288
++    assert int(opts['io_size'])==count(name)*int(opts['bs'])
++    block,qd,batch,*_=name.split('_')
++    assert int(opts['iodepth'])==int(qd[1:]) and int(opts['iodepth_batch_submit'])==int(batch[1:])
++    assert int(opts.get('iodepth_batch_complete_min',0))==(16 if '_c16_' in name else 1 if '_c1_' in name else 0)
++    svc,gap,irq,wait,defer,w,b,p=plan[name]
++    rows.append(dict(case=name,path=['','local','remote','relay'][route(name)],freeze=int('_free_' not in name),
++        reads=count(name),bs=opts['bs'],workload=opts['rw'],qd=opts['iodepth'],submit=opts['iodepth_batch_submit'],
++        complete_min=opts.get('iodepth_batch_complete_min','default'),service=svc,window=w,burst=b,period=p,irq_delay=irq,extra_us=wait))
++with (kit.parent/'manifest.csv').open('w') as f:
++    writer=csv.DictWriter(f,fieldnames=rows[0].keys());writer.writeheader();writer.writerows(rows)
++assert sum(r['reads'] for r in rows)==11136
++print('PASS guest argument dry run',len(rows),'jobs per boot')
+diff --git a/service_scan/README.md b/service_scan/README.md
+new file mode 100644
+index 0000000..f585c90
+--- /dev/null
++++ b/service_scan/README.md
+@@ -0,0 +1,9 @@
++# QD1 服务时间扫描
++
++server48 上在 sdp_level2 下执行 `bash service_scan/start`。首次运行先输入 master15、再输入 132 的 sudo 密码，仅在各自终端提示时输入。每次重新下载消融版 NM37 比特流并启动香山 Linux。保持 SSH 和 tmux 会话，sudo 若过期需在终端重新认证。运行期间请勿在两台机器上并行使用测试盘或重编程板卡。
++
++- 默认顺序为三次双盘实验与一次同盘经 server48 的跨机往返对照。可单独指定 remote 或 relay。inspect 只检查设备。远端导出器限定 master15 的 P4510，仅响应 [512,640) KiB 内的对齐只读请求，最多三个会话，等待连接 300 秒。中途终止后可能需等待旧服务超时再重新启动。
++- 每次启动按固定种子在三个区组内分别打乱 28 种条件。每组 32 笔，4 KiB io_uring direct 顺序读，QD1。服务下限 0、5000、10000、20000、30000、50000、100000 周期。其余配置沿用 location。每次启动 2688 笔，不计预读和启动探测。
++- 原始日志在 132 的 ~/sdp_nm37_w16/service_scan_master15/results。server48 自动下载复核到 build/service_scan/results，batch.*/paths 记录相应路径。by_boot.csv 保存每次启动内的统计，summary.csv 对每次启动的统计取中位数及范围。远端和同盘转发的结果分开报告。若回收中断，可在 sdp_level2 下执行 `d=$(mktemp -d build/service_scan/results/batch.XXXXXXXX)`，针对每个成功的 ID 执行 `SCAN_LIST=$d/paths bash service_scan/collect ID`，最后执行 `python3 service_scan/summary.py "$d"`。
++- 正下限时，首次 DMA 晚于该下限计为晚发。0 代表关闭下限，无晚发率。比较真实远端 free 和 stop 的晚发率、首次 DMA P95、CQ 周期及 fio IOPS。每个启动内每条件 96 笔。matched_n 是其中两盘预读内容相同的请求数，为 0 时不推断相同内容效果。同盘对照使用完全相同的内容，但网络路径也改变，不能声称已实现相同快照的双盘对照。仅分析首次 DMA 时间约束，不推断所有 I/O 阶段准时。
++- `bash service_scan/pack` 和 `bash service_scan/deploy` 用于重建与重新部署。旧 location 工程和结果保留。未使用并发 DMA 新比特流。
+diff --git a/service_scan/collect b/service_scan/collect
+new file mode 100755
+index 0000000..59351e1
+--- /dev/null
++++ b/service_scan/collect
+@@ -0,0 +1,21 @@
++#!/bin/bash
++set -euo pipefail
++cd "$(dirname "$0")"/..
++ssh132=(ssh -o BatchMode=yes -o IdentitiesOnly=yes -i "${SDP_KEY:-$HOME/.ssh/id_rsa_132}" -p 2222 yanjiarun@10.128.157.132)
++name=${1:?pass the run ID printed in the results path}
++[[ $name =~ ^[0-9]{8}T[0-9]{6}Z-[0-9]+$ ]] || exit 2
++kit=build/service_scan/kit
++mkdir -p build/service_scan/results
++d=$(mktemp -d "build/service_scan/results/$name.XXXXXXXX")
++echo "$d"
++"${ssh132[@]}" "cd sdp_nm37_w16/service_scan_master15/results/$name && tar czf - ." | tar xzf - -C "$d"
++[[ $(cat "$d/exit") == 0 ]]
++cmp "$d/software.sha256" "$kit/software.sha256"
++cmp "$d/hardware.sha256" "$kit/hardware.sha256"
++mkdir "$d/recheck"
++cp "$d"/{console.log,memory_stats0.csv} "$d/recheck/"
++topology=$(awk '/^LOCATION /{print $2}' "$d/console.log")
++python3 -I "$kit/report.py" "$d/recheck" "$topology"
++for f in location_io pairs interaction accuracy;do cmp "$d/$f.csv" "$d/recheck/$f.csv";done
++echo "PASS replicated $d/pairs.csv"
++echo "$d" >>"${SCAN_LIST:-/dev/null}"
+diff --git a/service_scan/deploy b/service_scan/deploy
+new file mode 100755
+index 0000000..0313941
+--- /dev/null
++++ b/service_scan/deploy
+@@ -0,0 +1,15 @@
++#!/bin/bash
++set -euo pipefail
++cd "$(dirname "$0")"/..
++mode=service_scan
++d=build/service_scan/kit
++exec 8>"$d.lock";flock -n 8
++remote=(ssh -i "$HOME/.ssh/id_rsa_132" -o BatchMode=yes -o IdentitiesOnly=yes -p 2222 -o ConnectTimeout=15 yanjiarun@10.128.157.132)
++tag=${mode}-$(date -u +%Y%m%dT%H%M%SZ)-$$
++cd "$d"
++sha256sum -c software.sha256 hardware.sha256 --quiet
++python3 -c 'import control;control.bit_check(control.HERE/"system.bit")'
++mapfile -t names < <(awk '{print $2}' software.sha256 hardware.sha256)
++"${remote[@]}" "test \$(hostname) = debian-qdma-dev && cd sdp_nm37_w16 && mkdir $tag"
++tar czf - "${names[@]}" software.sha256 hardware.sha256 | "${remote[@]}" "cd sdp_nm37_w16/$tag && tar xzf -"
++"${remote[@]}" "set -e; cd sdp_nm37_w16/$tag; sha256sum -c software.sha256 hardware.sha256 --quiet; python3 -I control.py inspect; python3 selftest.py; cd ..; ln -s $tag $tag.link; mv -Tf $tag.link service_scan_master15; echo STAGED $tag"
+diff --git a/service_scan/overlay.py b/service_scan/overlay.py
+new file mode 100644
+index 0000000..20d1fe0
+--- /dev/null
++++ b/service_scan/overlay.py
+@@ -0,0 +1,18 @@
++"""Apply the QD1 scan to a private copy of the working two-host kit."""
++import sys
++from pathlib import Path
++d=Path(sys.argv[1])
++def edit(file,old,new):
++    path=d/file
++    s=path.read_text()
++    if s.count(old)!=1:raise ValueError((file,old))
++    path.write_text(s.replace(old,new))
++edit('plan.py','def profiles(mode):','SERVICES=(0,5000,10000,20000,30000,50000,100000)\n\ndef profiles(mode):')
++edit('plan.py',"for gate,svc in (('off',0),('on',30000))","for svc in SERVICES for gate in [f's{svc}']")
++edit('run.sh','boots=1','boots=1\nif [[ $1 == remote ]];then boots=3;fi')
++edit('run.sh','echo "$out"','echo "$out"\necho "$boot" > boot_index')
++edit('export.py','try:accept(server,disk)','''try:
++            for _ in range(3):
++                accept(server,disk)''')
++edit('transport.py',"            print('WINDOW", """            print('MATCHED_LBAS',sum(int(peer[i]==pages[i])<<(i//8-128) for i in LBAS),flush=True)
++            print('WINDOW""")
+diff --git a/service_scan/pack b/service_scan/pack
+new file mode 100755
+index 0000000..df0adb2
+--- /dev/null
++++ b/service_scan/pack
+@@ -0,0 +1,30 @@
++#!/bin/bash
++set -euo pipefail
++cd "$(dirname "$0")"/..
++mode=location
++d=build/service_scan/kit
++mkdir -p "$d"
++exec 8>"$d.lock"; flock -n 8
++g=build/fsnvme16
++sha256sum -c linux/images.sha256 "$g/nm37_nociv_timing/inputs.sha256" --quiet
++cp nvme/remote132/{control.py,program.tcl,selftest.py} nm37/pci.py nvme/device.py paper/{plan.py,check.py,run.sh} "$d"
++cp location/master15 service_scan/report.py location/{transport,export}.py "$d/"
++cp build/paper/ablate/{system.bit,timing.txt,hardware.sha256} "$d/"
++(cd "$d"; sha256sum -c hardware.sha256 --quiet)
++python3 paper/overlay.py "$d" ablate
++python3 location/overlay.py "$d"
++python3 service_scan/overlay.py "$d"
++python3 "$d/plan.py" "$d" "$mode"
++TARGET_HZ=50000000 python3 linux/tools/image.py fsnvme "$d" --pause132
++python3 - "$d" <<'PY'
++from pathlib import Path
++import subprocess,sys
++d=Path(sys.argv[1])
++data=(d/'linux.bin').read_bytes()
++guest=(d/'pause_guest.sh').read_bytes()
++assert guest in data and b'--readonly' in guest
++subprocess.run(['busybox','sh','-n'],input=b'case x in\n'+guest+b'\nesac\n',check=True)
++PY
++g++ -std=c++20 -O1 -Wall -Werror -static -DSDP_SUITE132 -DSDP_PAUSE -I"$d" -Ihost -Invme -I"$g" -Ivendor/firesim/sim/midas/src/main/cc "$d/driver.cc" "$g/mmio.cc" build/NanhuSDP/{main,entry}.o build/NanhuSDP/{core,bridges}/*.o -lpthread -lgmp -lrt -o "$d/bar"
++(cd "$d"; bash -n run.sh; python3 selftest.py; sha256sum bar linux.hex mode target_hz control.py program.tcl verify132.py selftest.py pci.py device.py plan.py check.py run.sh report.py transport.py export.py master15 >software.sha256)
++python3 service_scan/test.py
+diff --git a/service_scan/report.py b/service_scan/report.py
+new file mode 100644
+index 0000000..7d566a0
+--- /dev/null
++++ b/service_scan/report.py
+@@ -0,0 +1,88 @@
++"""Check route provenance and pair by randomized block, not by individual IO."""
++import csv, re, sys
++from pathlib import Path
++from statistics import median
++sys.path.insert(0,str(Path(__file__).resolve().parent))
++from plan import SERVICES
++from check import analyze, matrix, need, records, save
++
++def report(root,mode):
++    text=(root/'console.log').read_text(errors='replace').replace('\r','')
++    tags=re.findall(r'^LOCATION (\w+)'+r' ([0-9a-f]{64})'*5+'$',text,re.M)
++    need(len(tags)==1 and tags[0][0]==mode and mode in ('relay','remote'),'missing or wrong topology')
++    _,a,b,c,d,snapshot=tags[0]
++    need((a==b)==(c==d)==(mode=='relay'),'inconsistent host/SSD identity')
++    need(len(records(text,'BIND '))==32*len(dict(matrix("location"))),'binding count')
++    windows=re.findall(r'^WINDOW start=1024 blocks=256 same=([01]) ([0-9a-f]{64})$',text,re.M)
++    need(len(windows)==1 and (windows[0][1]==snapshot)==bool(int(windows[0][0])),'invalid window digest')
++    same=int(windows[0][0])
++    if mode=='relay':need(same,'relay content changed')
++    else:need(b=='4a5451442455a6b3732e9517b5ed8561d4a833960ccbd608ebdd1b0d0514305e','wrong peer')
++    masks=re.findall(r'^MATCHED_LBAS (\d+)$',text,re.M)
++    need(len(masks)==1 and 0<=int(masks[0])<2**32 and
++         (int(masks[0])==2**32-1)==bool(same),'invalid page matching mask')
++    seq=0
++    meta={}
++    for name,_ in matrix('location'):
++        part=text.split('SDP_CASE_BEGIN '+name+'\n',1)[-1].split('SDP_CASE_END '+name+'\n',1)[0]
++        binds=records(part,'BIND ')
++        ios=records(part,'IO ')
++        freeze=records(part,'FREEZE ')
++        need(len(binds)==len(ios)==len(freeze)==32,name+' binding trace')
++        for i,(x,y,z) in enumerate(zip(binds,ios,freeze)):
++            seq+=1
++            route=2 if '_peer_' in name else 1
++            need(x==dict(seq=seq,route=route,fetch=y['fetch'],cid=y['cid'],lba=1024+i*8)
++                 and z['lba']==1024+i*8 and z['fetch']==y['fetch'] and z['cid']==y['cid'],
++                 name+' route/order mismatch')
++            meta[name,y['fetch']]=dict(topology=mode,same_content=same,matched=(int(masks[0])>>i)&1,sequence=seq,route=route,wall_ns=z['physical_ns'],
++                                      fetch_cq=y['cq_ack']-y['fetch'])
++    analyze(root,'location')
++    def load(file):
++        with (root/file).open() as f:return list(csv.DictReader(f))
++    data=load('paper_io.csv')
++    for row in data:row.update(meta.pop((row['profile'],int(row['fetch']))))
++    need(not meta,'missing transactions')
++    save(root/'location_io.csv',data)
++    stats=[]
++    for name,_ in matrix('location'):
++        group=[r for r in data if r['profile']==name]
++        service=int(group[0]['service'])
++        slips=[int(r['issue_slip']) for r in group]
++        stats.append(dict(profile=name,n=len(group),service=service,
++                          on_time=sum(v==0 for v in slips) if service else '',
++                          max_late=max(slips) if service else '',
++                          matched_pages=sum(r['matched'] for r in group)))
++    save(root/'accuracy.csv',stats)
++    trials={}
++    for run in load('runs.csv'):
++        name=run['profile']
++        group=[r for r in data if r['profile']==name]
++        trials[name]=dict(iops=int(run['iops']),**{
++            k:median(int(r[k]) for r in group) for k in
++            ('wall_ns','target_progress','first_issue','issue_slip','fetch_cq','fetch_notify')})
++    pairs=[]
++    effects=[]
++    for block in range(1,4):
++        for gate in [f's{n}' for n in SERVICES]:
++            delta={}
++            for flow in ('free','stop'):
++                left,right=[trials[f'b{block}_{p}_{flow}_{gate}'] for p in ('local','peer')]
++                delta[flow]={k:right[k]-left[k] for k in left}
++                row=dict(topology=mode,same_content=same,block=block,gate=gate,flow=flow)
++                for label,values in [('local',left),('peer',right),('delta',delta[flow])]:
++                    row.update({label+'_'+k:v for k,v in values.items()})
++                pairs.append(row)
++            effects.append(dict(topology=mode,same_content=same,block=block,gate=gate,
++                **{k:delta['free'][k]-delta['stop'][k] for k in delta['free']}))
++    save(root/'pairs.csv',pairs)
++    save(root/'interaction.csv',effects)
++    for gate in [f's{n}' for n in SERVICES]:
++        for flow in ('free','stop'):
++            group=[r for r in pairs if r['gate']==gate and r['flow']==flow]
++            print(mode,gate,flow,'peer minus local, median of three blocks',
++                  {k:median(r[k] for r in group) for k in group[0] if k.startswith('delta_')})
++    if not same:print('WARNING different payloads, timing comparison only, not identical snapshots')
++    print('PASS binding and timing checks',mode,'snapshot SHA256',snapshot)
++
++if __name__=='__main__':report(Path(sys.argv[1]),sys.argv[2])
+diff --git a/service_scan/start b/service_scan/start
+new file mode 100755
+index 0000000..e84cd61
+--- /dev/null
++++ b/service_scan/start
+@@ -0,0 +1,30 @@
++#!/bin/bash
++set -euo pipefail
++cd "$(dirname "$0")"/..
++target=(ssh -o BatchMode=yes -o IdentitiesOnly=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -i "${SDP_KEY:-$HOME/.ssh/id_rsa_132}" -p 2222 yanjiarun@10.128.157.132)
++case ${1:-all} in
++ inspect) "${target[@]}" 'cd sdp_nm37_w16/service_scan_master15 && bash run.sh inspect && bash master15 inspect';exit;;
++ all) action='bash master15 && bash run.sh relay';count=4;;
++ remote) action='bash master15';count=3;;
++ relay) action='bash run.sh relay';count=1;;
++ *) exit 2;;
++esac
++mkdir -p build/service_scan/results
++batch=$(mktemp -d build/service_scan/results/batch.XXXXXXXX)
++echo "Batch $batch"
++export SCAN_LIST=$batch/paths
++r=$("${target[@]}" 'mktemp -d /tmp/sdp-scan.XXXXXXXX')
++[[ $r =~ ^/tmp/sdp-scan\.[[:alnum:]]{8}$ ]]
++l=$(mktemp -d /tmp/sdp-scan.XXXXXXXX)
++trap 'rm -f "$l/link"; rmdir "$l"; "${target[@]}" "rm -f $r/link; rmdir $r" || true' EXIT
++args=()
++if [[ $count != 3 ]];then
++  args=(-R "$r/link:$l/link" -L "$l/link:/run/sdp-location-1010.sock")
++  action+=" $r/link"
++fi
++rc=0
++"${target[@]}" -tt "${args[@]}" "cd sdp_nm37_w16/service_scan_master15 && $action" | tee "$batch/launch.log" || rc=$?
++mapfile -t ids < <(tr -d '\r' < "$batch/launch.log" | sed -nE 's|^exit=0 .*/results/([0-9]+T[0-9]+Z-[0-9]+)/run.log$|\1|p')
++for id in "${ids[@]}";do bash service_scan/collect "$id";done
++[[ $rc == 0 && ${#ids[@]} == "$count" ]] || { echo "Incomplete batch $batch";exit 1; }
++python3 service_scan/summary.py "$batch"
+diff --git a/service_scan/summary.py b/service_scan/summary.py
+new file mode 100644
+index 0000000..d5ca75d
+--- /dev/null
++++ b/service_scan/summary.py
+@@ -0,0 +1,58 @@
++"""Compute per-boot percentiles, then report variation across independent boots."""
++import csv,sys,statistics as st
++from collections import defaultdict
++from pathlib import Path
++
++def save(file,rows):
++    with file.open('w') as f:
++        writer=csv.DictWriter(f,fieldnames=rows[0])
++        writer.writeheader()
++        writer.writerows(rows)
++
++def summarize(batch):
++    boots=[]
++    seen=set()
++    for path in (batch/'paths').read_text().splitlines():
++        root=Path(path)
++        with (root/'recheck/location_io.csv').open() as f:data=list(csv.DictReader(f))
++        with (root/'recheck/runs.csv').open() as f:runs=list(csv.DictReader(f))
++        boot=int((root/'boot_index').read_text())
++        mode=data[0]['topology']
++        if (mode,boot) in seen or len(data)!=2688 or len(runs)!=84:raise ValueError('duplicate or incomplete boot')
++        seen.add((mode,boot))
++        groups=defaultdict(list)
++        for row in data:groups[row['profile'].split('_',1)[1]].append(row)
++        for name,group in sorted(groups.items()):
++            path,flow,gate=name.split('_')
++            svc=int(gate[1:])
++            iops=[int(r['iops']) for r in runs if r['profile'].endswith('_'+name)]
++            if len(group)!=96 or len(iops)!=3:raise ValueError(name)
++            values=lambda key:[int(r[key]) for r in group]
++            slips=values('issue_slip')
++            matched=[int(r['issue_slip']) for r in group if r['matched']=='1']
++            boots.append(dict(mode=mode,boot=boot,path=path,flow=flow,service=svc,
++                 n=len(group),late=sum(v>0 for v in slips) if svc else '',
++                 late_pct=100*sum(v>0 for v in slips)/len(group) if svc else '',
++                 worst_late=max(slips) if svc else '',matched_n=len(matched),
++                 matched_late=sum(v>0 for v in matched) if matched and svc else '',
++                 issue_p50=st.median(values('first_issue')),
++                 issue_p95=st.quantiles(values('first_issue'),n=100,method='inclusive')[94],
++                 fetch_cq=st.median(values('fetch_cq')),wall_us=st.median(values('wall_ns'))/1000,
++                 iops=st.median(iops)))
++    if not boots:raise ValueError('empty batch')
++    save(batch/'by_boot.csv',boots)
++    groups=defaultdict(list)
++    for row in boots:groups[tuple(row[k] for k in ('mode','path','flow','service'))].append(row)
++    out=[]
++    for (mode,path,flow,svc),rows in sorted(groups.items()):
++        result=dict(mode=mode,path=path,flow=flow,service=svc,boots=len(rows))
++        for key in ('late_pct','worst_late','issue_p50','issue_p95','fetch_cq','wall_us','iops'):
++            vals=[r[key] for r in rows if r[key]!='']
++            for stat,fn in [('median',st.median),('min',min),('max',max)]:
++                result[key+'_'+stat]=fn(vals) if vals else ''
++        out.append(result)
++        if path=='peer':print(mode,flow,svc,'late %',result['late_pct_median'],'IOPS',result['iops_median'])
++    save(batch/'summary.csv',out)
++    print('Verified boots',sorted(seen),batch/'summary.csv')
++
++if __name__=='__main__':summarize(Path(sys.argv[1]))
+diff --git a/service_scan/test.py b/service_scan/test.py
+new file mode 100644
+index 0000000..108b641
+--- /dev/null
++++ b/service_scan/test.py
+@@ -0,0 +1,99 @@
++import sys,socket,struct,threading
++from pathlib import Path
++sys.path.insert(0,str(Path('build/service_scan/kit').resolve()))
++from transport import serve,export,fetch,exact,HEADER,LBAS,REQ
++class Disk:
++    bs=512
++    blocks=1280
++    ids=ctrl=ns=b''
++    def __init__(self):self.calls=[]
++    def read(self,lba,n):
++        self.calls.append(lba)
++        return bytes([lba%256])*n
++def reject(fn):
++    try:fn()
++    except ValueError:return
++    raise AssertionError('unexpected acceptance')
++a,b=Disk(),Disk()
++u,v=socket.socketpair()
++x,y=socket.socketpair()
++for s in (u,v,x,y):s.settimeout(3)
++pages={i:bytes([i%256])*4096 for i in LBAS}
++peer=threading.Thread(target=export,args=(v,b))
++broker=threading.Thread(target=serve,args=(x,a,u,{1:pages,2:pages}))
++peer.start()
++exact(u,HEADER.size)
++broker.start()
++for seq,route in enumerate([0,1,2,1,2]):
++    request=struct.pack('<QII',1024+8*seq,4096,route)
++    y.sendall(request[:3])
++    y.sendall(request[3:])
++    ns,path,count=struct.unpack('<QII',exact(y,16))
++    assert ns>0 and (path,count)==(route,seq) and exact(y,4096)==pages[1024+8*seq]
++y.close()
++broker.join()
++u.close()
++peer.join()
++assert a.calls==[1024,1032,1048] and b.calls==[1040,1056]
++for lba,n in [(256,4096),(1,4096),(8,8192)]:
++    l,r=socket.socketpair()
++    with l,r:
++        l.sendall(REQ.pack(lba,n))
++        reject(lambda:export(r,b))
++for lba,route in [(0,3),(256,1),(1024,1)]:
++    l,r=socket.socketpair()
++    with l,r:
++        l.sendall(struct.pack('<QII',lba,4096,route))
++        reject(lambda:serve(r,a,None,{1:{1024:b'wrong data'}}))
++print('PASS route selection, response data, invalid range, binding and corruption rejection')
++# Reuse the existing complete guest/controller fixture and inject route receipts.
++import contextlib,io,tempfile
++import selftest
++from report import report,matrix
++mode='location'
++src=Path('paper/test_parser.py').read_text()
++exec(src[src.index('def fixture()'):src.index('with TemporaryDirectory')])
++lines=['LOCATION relay '+' '.join(c*64 for c in 'aabbc')]
++seq=0
++lines.append("MATCHED_LBAS 4294967295")
++lines.append('WINDOW start=1024 blocks=256 same=1 '+'c'*64)
++for line in fixture().splitlines():
++    if ' lba=' in line:
++        import re
++        line=re.sub(r'lba=(\d+)',lambda x:'lba='+str(1024+int(x[1])),line)
++    if line.startswith('SDP_CASE_BEGIN '):route=2 if '_peer_' in line else 1
++    if line.startswith('FREEZE '):
++        seq+=1
++        lines.append(f'BIND seq={seq} route={route} '+line.split(' ',1)[1].split(' submit')[0])
++    lines.append(line)
++text='\n'.join(lines)
++with tempfile.TemporaryDirectory() as tmp,contextlib.redirect_stdout(io.StringIO()):
++    root=Path(tmp)
++    (root/'memory_stats0.csv').write_text('totalReads,totalWrites,brespError,rrespError\n100,200,0,0\n')
++    def run(log,kind='relay'):
++        (root/'console.log').write_text(log)
++        report(root,kind)
++    run(text)
++    for file,n in [('pairs',42),('interaction',21),('location_io',2688),('accuracy',84)]:
++        assert len((root/(file+'.csv')).read_text().splitlines())==n+1
++    reject(lambda:run(text,'remote'))
++    run(text.replace(lines[0],'LOCATION remote '+' '.join(['a'*64,'4a5451442455a6b3732e9517b5ed8561d4a833960ccbd608ebdd1b0d0514305e','c'*64,'d'*64,'c'*64])),'remote')
++    import shutil
++    from summary import summarize
++    paths=[]
++    for boot in range(1,4):
++        folder=root/str(boot)
++        (folder/'recheck').mkdir(parents=True)
++        (folder/'boot_index').write_text(str(boot))
++        for file in ['location_io.csv','runs.csv']:shutil.copy(root/file,folder/'recheck')
++        paths.append(str(folder))
++    (root/'paths').write_text('\n'.join(paths))
++    summarize(root)
++    assert len((root/'by_boot.csv').read_text().splitlines())==85
++    assert len((root/'summary.csv').read_text().splitlines())==29
++    (root/'paths').write_text('\n'.join(paths+paths[:1]))
++    reject(lambda:summarize(root))
++    for old,new in [('BIND ','BAD '),('route=1','route=2'),('seq=1 ','seq=2 '),('ARM ','BAD '),('status=0','status=1'),('t2=','t2=900000000')]:
++        assert old in text
++        reject(lambda:run(text.replace(old,new,1)))
++print('PASS 2688-read fixtures, both topologies and seven injected faults')
