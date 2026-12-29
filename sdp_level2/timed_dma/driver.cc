@@ -262,9 +262,11 @@ void sdp_t::tick(){
       if(arm){r[9]|=1u<<26;fprintf(stderr,"ARM t=%lu\n",t);}
       if(kind==9 && ((r[9]>>28)&7)==3 && dev->state==Controller::PAYLOAD && dev->job.q==1){
         auto irq=r[9]&(1u<<27);
+        StageRegisters regs;
         r=stage_job(dev->job,cfg,xfer,t,[&](const Reply& w){
-          for(unsigned i=0;i<9;i++)write(a.word0+i*4,w[i]);
-          write(a.word9,w[9]);
+          regs.append(w,[&](unsigned i,u32 value){
+            write(i==9?a.word9:a.word0+i*4,value);
+          });
         });
         r[9]|=irq;
       }
