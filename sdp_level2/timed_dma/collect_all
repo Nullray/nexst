@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 export SDP_RUN_DIR=${SDP_RUN_DIR:-timed_dma}
-[[ $SDP_RUN_DIR =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || { echo "Invalid remote run directory" >&2; exit 2; }
+[[ $SDP_RUN_DIR =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*(/timed)?$ ]] || { echo "Invalid remote run directory" >&2; exit 2; }
 cd "$(dirname "$0")"/..
 if (($#==0)); then
  ids=$(ssh -i "$HOME/.ssh/id_rsa_132" -o BatchMode=yes -o IdentitiesOnly=yes -p 2222 yanjiarun@10.128.157.132 "cd sdp_nm37_w16/$SDP_RUN_DIR/results && ls -1 | sort | tail -3")
