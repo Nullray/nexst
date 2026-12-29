@@ -1,0 +1,27 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"/..
+d="$PWD/build/timed_dma/sim"
+fw="$PWD/build/fsnvme16/ref/trace.hex"
+for flow in 0 1;do
+ for wait in 0 128;do
+  dir="$d/f${flow}w${wait}"
+  mkdir -p "$dir"
+  (cd "$dir"; timeout 420 ../VNanhuSDP +loadmem="$fw" +mm_useHardwareDefaultRuntimeSettings_0 +mm_readLatency_0=30 +mm_writeLatency_0=30 +service=1 +window=16 +burst=2 +period=1 +dma_gap=0 +flow=$flow +physical_wait=$wait >run.log 2>&1) &
+  ids+=("$!")
+ done
+done
+for pid in "${ids[@]}";do wait "$pid";done
+python3 - <<'PY'
+from pathlib import Path
+import re
+for f in (0,1):
+    spans=[]
+    for w in (0,128):
+        log=Path(f'build/timed_dma/sim/f{f}w{w}/run.log').read_text()
+        assert 'TEST_REPORT 131328 result=0' in log and '*** PASSED ***' in log
+        assert log.count('ARM t=')==f
+        spans.append(int(re.search(r'NVME_CQ q=1 .*irq_cycle=(\d+)',log)[1])-int(re.search(r'NVME_READ .*fetch=(\d+)',log)[1]))
+    print(f,spans,flush=True)
+    assert (spans[1]>spans[0]) if f else (spans[0]==spans[1])
+PY
