@@ -1,0 +1,343 @@
+diff --git a/hw/misc/scope_fpga_vswitch.c b/hw/misc/scope_fpga_vswitch.c
+index a0bb11f..ea23c81 100644
+--- a/hw/misc/scope_fpga_vswitch.c
++++ b/hw/misc/scope_fpga_vswitch.c
+@@ -4,10 +4,12 @@
+ #include "hw/pci/pcie.h"
+ #include "hw/core/qdev-properties.h"
+ #include "qemu/log.h"
++#include "qemu/error-report.h"
+ #include "qapi/error.h"
+ #include "qemu/main-loop.h"
+ #include "qemu/thread.h"
+ #include "qemu/atomic.h"
++#include "system/system.h"
+ #include "block/nvme.h"
+ #include "hw/net/igb_regs.h"
+ #include "net/checksum.h"
+@@ -485,6 +487,10 @@ static bool scope_init_nvme_capability_cache(ScopeProxyState *s, Error **errp);
+ struct ScopeProxyState {
+     PCIDevice parent_obj;
+ 
++    Notifier exit_notifier;
++    bool exit_notifier_registered;
++    bool backend_cleanup_failed;
++
+     int xdma_fd;
+     int xdma_ctrl_fd;
+     int xdma_bypass_fd;
+@@ -7140,6 +7146,15 @@ static void scope_proxy_cleanup(ScopeProxyState *s)
+ {
+     unsigned int i;
+ 
++    /*
++     * Unrealize and process exit share teardown.  Unregister before freeing
++     * anything so device removal followed by process exit remains safe.
++     */
++    if (s->exit_notifier_registered) {
++        qemu_remove_exit_notifier(&s->exit_notifier);
++        s->exit_notifier_registered = false;
++    }
++
+     if (s->rx_thread_started) {
+         qatomic_set(&s->rx_thread_stop, 1);
+         qemu_thread_join(&s->rx_thread);
+@@ -7168,19 +7183,7 @@ static void scope_proxy_cleanup(ScopeProxyState *s)
+         scope_gds_clear_restore_pages(&s->gds);
+     }
+ 
+-    if (s->dma32_db_map) {
+-        munmap(s->dma32_db_map, s->dma32_db.size);
+-        s->dma32_db_map = NULL;
+-    }
+-    if (s->ecam_shadow_map) {
+-        munmap(s->ecam_shadow_map, HOST_ECAM_SHADOW_SIZE);
+-        s->ecam_shadow_map = NULL;
+-    }
+-    if (s->xdma_ctrl_fd >= 0 && s->dma32_db.size) {
+-        ioctl(s->xdma_ctrl_fd, XDMA_IOC_DMA32_DB_FREE);
+-        memset(&s->dma32_db, 0, sizeof(s->dma32_db));
+-    }
+-
++    /* Stop physical DMA while mappings and control buffers still exist. */
+     if (s->backends) {
+         for (i = 0; i < SCOPE_VSWITCH_MAX_BACKENDS; i++) {
+             ScopeBackend *be = &s->backends[i];
+@@ -7203,6 +7206,23 @@ static void scope_proxy_cleanup(ScopeProxyState *s)
+             g_free(be->peer_memory_device);
+         }
+     }
++    if (s->dma32_db_map) {
++        munmap(s->dma32_db_map, s->dma32_db.size);
++        s->dma32_db_map = NULL;
++    }
++    if (s->ecam_shadow_map) {
++        munmap(s->ecam_shadow_map, HOST_ECAM_SHADOW_SIZE);
++        s->ecam_shadow_map = NULL;
++    }
++    if (s->xdma_ctrl_fd >= 0 && s->dma32_db.size) {
++        if (!s->backend_cleanup_failed) {
++            ioctl(s->xdma_ctrl_fd, XDMA_IOC_DMA32_DB_FREE);
++        } else {
++            error_report("SCOPE: backend drain failed; DMA32 FREE skipped; "
++                         "preserve DDR and inspect hardware");
++        }
++        memset(&s->dma32_db, 0, sizeof(s->dma32_db));
++    }
+     if (s->xdma_bypass_fd >= 0) {
+         close(s->xdma_bypass_fd);
+         s->xdma_bypass_fd = -1;
+@@ -7229,6 +7249,18 @@ static void scope_proxy_cleanup(ScopeProxyState *s)
+     s->backend_count = 0;
+ }
+ 
++static void scope_proxy_process_exit(Notifier *notifier, void *opaque)
++{
++    ScopeProxyState *s = container_of(notifier, ScopeProxyState, exit_notifier);
++
++    SCOPE_PRINTF("[SCOPE PROXY][EXIT] process cleanup begin\n");
++    scope_proxy_cleanup(s);
++    SCOPE_PRINTF("[SCOPE PROXY][EXIT] process cleanup %s\n",
++                 s->backend_cleanup_failed ?
++                 "failed; preserve DDR and backend state" : "complete");
++    SCOPE_FFLUSH(stdout);
++}
++
+ static void scope_proxy_realize(PCIDevice *pci_dev, Error **errp)
+ {
+     ScopeProxyState *s = SCOPE_PROXY(pci_dev);
+@@ -7450,6 +7482,13 @@ static void scope_proxy_realize(PCIDevice *pci_dev, Error **errp)
+                s->xdma_event_dev);
+     }
+     SCOPE_PRINTF("[SCOPE PROXY] DMA32 CFG/BAR RX thread started.\n\n");
++    /*
++     * QEMU quit does not unrealize every device.  Register successful
++     * realization for process exit separately from PCIDeviceClass.exit.
++     */
++    s->exit_notifier.notify = scope_proxy_process_exit;
++    qemu_add_exit_notifier(&s->exit_notifier);
++    s->exit_notifier_registered = true;
+     return;
+ 
+ fail:
+diff --git a/hw/misc/scope_fpga_vswitch_igb_backend.c b/hw/misc/scope_fpga_vswitch_igb_backend.c
+index 3ed1cce..b8afa64 100644
+--- a/hw/misc/scope_fpga_vswitch_igb_backend.c
++++ b/hw/misc/scope_fpga_vswitch_igb_backend.c
+@@ -11,6 +11,7 @@
+ #define SCOPE_IGB_PENDING_DEPTH         64U
+ #define SCOPE_IGB_VISIBILITY_RETRY_US   100U
+ #define SCOPE_IGB_RESET_TIMEOUT_US      200000U
++#define SCOPE_IGB_MASTER_TIMEOUT_US     200000U
+ #define SCOPE_IGB_SUPPORTED_CAUSES      E1000_EICR_LEGACY_MASK
+ 
+ /* Linux igb uses the legacy queue-0 aliases for 82580 queues 0..3. */
+@@ -855,6 +856,40 @@ static bool scope_igb_backend_realize(ScopeProxyState *s, Error **errp)
+     return scope_igb_reset_real(s, errp);
+ }
+ 
++static bool scope_igb_stop_real(ScopeProxyState *s)
++{
++    uint32_t ctrl, status;
++    int64_t deadline;
++
++    if (!scope_igb_real_write32(s, E1000_IMC, UINT32_MAX) ||
++        !scope_igb_real_write32(s, E1000_EIMC, UINT32_MAX) ||
++        !scope_igb_real_write32(s, E1000_RCTL, 0) ||
++        !scope_igb_real_write32(s, E1000_TCTL, E1000_TCTL_PSP) ||
++        !scope_igb_real_read32(s, E1000_CTRL, &ctrl) || ctrl == UINT32_MAX ||
++        (ctrl & E1000_CTRL_RST) ||
++        !scope_igb_real_write32(s, E1000_CTRL,
++                              ctrl | E1000_CTRL_GIO_MASTER_DISABLE)) {
++        return false;
++    }
++
++    /*
++     * STATUS flushes the writes.  The Linux igb handshake waits for pending
++     * PCIe requests without resetting the controller or editing descriptors.
++     */
++    deadline = g_get_monotonic_time() + SCOPE_IGB_MASTER_TIMEOUT_US;
++    do {
++        if (!scope_igb_real_read32(s, E1000_STATUS, &status) ||
++            status == UINT32_MAX) {
++            return false;
++        }
++        if (!(status & E1000_STATUS_GIO_MASTER_ENABLE)) {
++            return true;
++        }
++        g_usleep(1000);
++    } while (g_get_monotonic_time() < deadline);
++    return false;
++}
++
+ static void scope_igb_backend_cleanup(ScopeProxyState *s, ScopeBackend *be)
+ {
+     ScopeBackend *saved = s->active;
+@@ -863,9 +898,22 @@ static void scope_igb_backend_cleanup(ScopeProxyState *s, ScopeBackend *be)
+         return;
+     }
+     s->active = be;
+-    scope_igb_real_write32(s, E1000_IMC, UINT32_MAX);
+-    scope_igb_real_write32(s, E1000_RCTL, 0);
+-    scope_igb_real_write32(s, E1000_TCTL, E1000_TCTL_PSP);
++    if (scope_igb_stop_real(s)) {
++        /* Never restore saved BME into a controller holding guest rings. */
++        be->original_pci_command &= ~PCI_COMMAND_MASTER;
++        SCOPE_PRINTF("[SCOPE IGB][STOP] real=%s RX/TX disabled; "
++                     "PCIe requests drained\n", be->real_host_bdf);
++    } else {
++        /*
++         * Runtime's BME check must reject reset/unload after a failed drain;
++         * do not disguise the failure by forcibly restoring BME=0.
++         */
++        be->pci_command_saved = false;
++        s->backend_cleanup_failed = true;
++        error_report("SCOPE: 82580 %s DMA drain failed; "
++                     "preserving PCI command; do not reset or reload DDR",
++                     be->real_host_bdf);
++    }
+     g_free(be->igb);
+     be->igb = NULL;
+     s->active = saved;
+diff --git a/hw/misc/scope_fpga_vswitch_xhci_backend.c b/hw/misc/scope_fpga_vswitch_xhci_backend.c
+index 241637c..e7150d4 100644
+--- a/hw/misc/scope_fpga_vswitch_xhci_backend.c
++++ b/hw/misc/scope_fpga_vswitch_xhci_backend.c
+@@ -15,6 +15,7 @@
+ #define SCOPE_XHCI_HSE           (1U << 2)
+ #define SCOPE_XHCI_HCE           (1U << 12)
+ #define SCOPE_XHCI_CNR           (1U << 11)
++#define SCOPE_XHCI_LEGACY_RESERVED 0x000e1feeU
+ 
+ struct ScopeXhciState {
+     uint8_t pci_config[256];
+@@ -23,6 +24,9 @@ struct ScopeXhciState {
+     uint32_t runtime;
+     uint32_t doorbell;
+     uint32_t doorbell_end;
++    uint32_t legacy;
++    uint32_t legacy_support;
++    uint32_t legacy_control;
+     bool dma_ready;
+     bool initialized;
+     bool failed;
+@@ -296,16 +300,28 @@ static bool scope_xhci_realize(ScopeProxyState *s, Error **errp)
+         }
+         if ((value & 0xff) == 1) {
+             uint32_t control;
+-            const uint32_t reserved = (7U << 1) | (0xffU << 5) | (7U << 17);
++
++            if (x->legacy) {
++                error_setg(errp, "xhci: duplicate legacy support capability");
++                return false;
++            }
+ 
+             if (!scope_real_bar_read32(s, ext + 4, &control) ||
+                 !scope_real_bar_write32(s, ext, value | (1U << 24)) ||
+                 !scope_real_bar_write32(s, ext + 4,
+-                                        (control & reserved) | (7U << 29))) {
++                        (control & SCOPE_XHCI_LEGACY_RESERVED) | (7U << 29))) {
+                 error_setg(errp,
+                            "xhci: cannot assert OS ownership/disable SMI");
+                 return false;
+             }
++            /* The host owns physical firmware handoff. Present an OS-owned
++             * capability with SMIs disabled to the guest, including FINAL
++             * PCI fixups that run before pci_dma_configure()/driver probe.
++             * Guest handoff must not change physical ownership or enable SMI.
++             */
++            x->legacy = ext;
++            x->legacy_support = (value | (1U << 24)) & ~(1U << 16);
++            x->legacy_control = control & SCOPE_XHCI_LEGACY_RESERVED;
+         }
+         if (!(value & 0xff00)) {
+             ext = 0;
+@@ -323,10 +339,11 @@ static bool scope_xhci_realize(ScopeProxyState *s, Error **errp)
+         return false;
+     }
+     SCOPE_PRINTF("[SCOPE XHCI] physical %s -> guest backend=%u "
+-                 "DMA bus base=0x%016" PRIx64 " legacy INTx\n",
++                 "DMA bus base=0x%016" PRIx64
++                 " legacy INTx handoff=0x%x\n",
+                  s->active->real_host_bdf, s->active->id,
+                  s->fpga_bypass_bar_base + s->bypass_coherent_alias_base +
+-                 s->guest_ddr_base);
++                 s->guest_ddr_base, x->legacy);
+     return true;
+ }
+ 
+@@ -376,6 +393,26 @@ static bool scope_xhci_commit_write(ScopeProxyState *s,
+            scope_real_bar_read32(s, x->operational + 4, &fence);
+ }
+ 
++static void scope_xhci_overlay_handoff(ScopeXhciState *x, uint32_t offset,
++                                      uint8_t size, uint64_t *data)
++{
++    unsigned i;
++
++    if (!x->legacy) {
++        return;
++    }
++    for (i = 0; i < 2; i++) {
++        uint32_t reg = x->legacy + i * 4U;
++        unsigned shift = (reg & 7U) * 8U;
++        uint32_t value = i ? x->legacy_control : x->legacy_support;
++
++        if (reg >= offset && (uint64_t)reg + 4 <= (uint64_t)offset + size) {
++            *data = (*data & ~((uint64_t)UINT32_MAX << shift)) |
++                    ((uint64_t)value << shift);
++        }
++    }
++}
++
+ static void scope_xhci_process_bar_packet(
+     ScopeProxyState *s, const struct scope_dma32_packet *pkt)
+ {
+@@ -413,6 +450,9 @@ static void scope_xhci_process_bar_packet(
+         !(pkt->bar_offset & (size - 1U))) {
+         if (read) {
+             ok = scope_real_bar_read(s, pkt->bar_offset, size, &data);
++            if (ok) {
++                scope_xhci_overlay_handoff(x, pkt->bar_offset, size, &data);
++            }
+             /* Legacy mode uses only interrupter zero. */
+             if (ok && ((pkt->bar_offset == 4 && size == 4) ||
+                        (pkt->bar_offset == 0 && size == 8))) {
+@@ -420,6 +460,23 @@ static void scope_xhci_process_bar_packet(
+                 hcs = (hcs & ~(0x7ffU << 8)) | (1U << 8);
+                 data = (data & UINT32_MAX) | ((uint64_t)hcs << 32);
+             }
++        } else if (x->legacy &&
++                   (uint64_t)pkt->bar_offset < (uint64_t)x->legacy + 8 &&
++                   (uint64_t)pkt->bar_offset + size > x->legacy) {
++            /* Only natural dword handoff stores; never forward even after
++             * DMAP. Ownership is fixed OS-owned, SMI enables/events stay 0.
++             * In particular, Linux's early USBLEGCTLSTS write needs no DMA.
++             */
++            ok = size == 4 &&
++                 strobe == scope_pack_wstrb4_for_offset(pkt->bar_offset) &&
++                 (pkt->bar_offset == x->legacy ||
++                  pkt->bar_offset == x->legacy + 4);
++            if (ok) {
++                SCOPE_PRINTF("[SCOPE XHCI][HANDOFF] backend=%u off=0x%x "
++                             "virtual=1 dma_ready=%d bus_master=%d\n",
++                             s->active->id, pkt->bar_offset,
++                             x->dma_ready, x->bus_master);
++            }
+         } else if (x->dma_ready && x->bus_master) {
+             if (pkt->bar_offset >= x->doorbell &&
+                 pkt->bar_offset < x->doorbell_end) {
+@@ -456,6 +513,13 @@ static void scope_xhci_process_bar_packet(
+                   read ? "read" : "write", s->active->id, pkt->seq,
+                   pkt->bar_offset, size, ok ? 0 : 2,
+                   read ? data : value, x->failed);
++    if (!ok) {
++        error_report("SCOPE xhci: rejected BAR %s backend=%u seq=%u "
++                     "off=0x%x size=%u dma_ready=%d bus_master=%d failed=%d",
++                     read ? "read" : "write", s->active->id, pkt->seq,
++                     pkt->bar_offset, size, x->dma_ready, x->bus_master,
++                     x->failed);
++    }
+     scope_write_bar_response(s, pkt->seq, ok ? 0 : 2,
+                              read ? data : 0, read, false);
+ }
